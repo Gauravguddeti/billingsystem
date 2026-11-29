@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import * as dotenv from 'dotenv';
 import { neon } from '@neondatabase/serverless';
+import type { ToolExecutionContext } from '../lib/ai/tools';
 
 dotenv.config({ path: '.env.local' });
 
@@ -13,7 +14,10 @@ async function main() {
   const { queryAsTenant, runAsTenant } = await import('../lib/db');
   const { createEmptyAiDraft } = await import('../lib/ai/draft-utils');
   const { executeAiTool } = await import('../lib/ai/tools');
-  const { executePendingAiAction } = await import('../lib/ai/confirm-executor');
+  const { executePendingAiAction, executeSaveInvoiceFromDraft } = await import(
+    '../lib/ai/confirm-executor'
+  );
+  const { getActiveUserMemories, saveUserMemory } = await import('../lib/ai/memory');
   const { runAiConversationTurn } = await import('../lib/ai/orchestrator');
 
   const sql = neon(process.env.DATABASE_URL);
@@ -270,6 +274,217 @@ async function main() {
     assert.equal(Number(pachakAfter.stock_qty), 16); // 20 - 4 = 16
     console.log('   ✅ Test 9: Normal invoice stock deduction (20 -> 16) verified');
 
+    // 11. Direct 1-click Save Draft & double-click idempotency + multi-bill per conversation
+    const directConvId = randomUUID();
+    const emptySeedDraft = createEmptyAiDraft();
+    await queryAsTenant(
+      userA,
+      (txn) => txn`
+        INSERT INTO ai_conversations (id, user_id, title, draft_json)
+        VALUES (${directConvId}::uuid, ${userA}::uuid, 'Direct Save Test', ${JSON.stringify(emptySeedDraft)}::jsonb)
+      `
+    );
+    const directCtx: ToolExecutionContext = {
+      userId: userA,
+      conversationId: directConvId,
+      draft: { ...emptySeedDraft },
+      uiBlocks: [],
+      syncTopics: new Set<string>(),
+      lastUserMessage: 'Bill 1 Pachak for Ram Enterprises',
+    };
+    await executeAiTool('set_draft_customer', JSON.stringify({ customer_name: 'Ram Enterprises' }), directCtx);
+    await executeAiTool('upsert_draft_item', JSON.stringify({ action: 'add', item_name: 'Pachak', quantity: 1 }), directCtx);
+
+    const [directFirst, directSecond] = await Promise.all([
+      executeSaveInvoiceFromDraft({ userId: userA, draft: directCtx.draft, conversationId: directConvId }),
+      executeSaveInvoiceFromDraft({ userId: userA, draft: directCtx.draft, conversationId: directConvId }),
+    ]);
+    assert.equal(directFirst.ok, true);
+    assert.equal(directSecond.ok, true);
+    assert.ok(directFirst.alreadyExecuted || directSecond.alreadyExecuted);
+    assert.equal(
+      directFirst.receipt.invoice_number,
+      directSecond.receipt.invoice_number
+    );
+
+    // Clear saved state and save a 2nd direct bill in same conversation (ensures no audit key collision)
+    await executeAiTool('reset_draft', '{}', directCtx);
+    await executeAiTool('set_draft_customer', JSON.stringify({ customer_name: 'Ram Enterprises' }), directCtx);
+    await executeAiTool('upsert_draft_item', JSON.stringify({ action: 'add', item_name: 'Pachak', quantity: 1 }), directCtx);
+    const directThird = await executeSaveInvoiceFromDraft({
+      userId: userA,
+      draft: directCtx.draft,
+      conversationId: directConvId,
+    });
+    assert.equal(directThird.ok, true);
+    assert.notEqual(directThird.receipt.invoice_number, directFirst.receipt.invoice_number);
+    console.log(
+      `   ✅ Test 11: 1-click Save idempotency & multi-bill safety (${directFirst.receipt.invoice_number} & ${directThird.receipt.invoice_number}) verified`
+    );
+
+    // 12. Mandatory Delete Confirmation (Invoice soft-delete, Product, Customer + Same-Turn Guard + RLS)
+    const delCtx: ToolExecutionContext = {
+      userId: userA,
+      conversationId: directConvId,
+      draft: createEmptyAiDraft(),
+      uiBlocks: [],
+      syncTopics: new Set<string>(),
+      lastUserMessage: 'Delete that invoice now yes confirm',
+      priorPendingActions: new Map(),
+      createdActionIdsInTurn: new Set(),
+    };
+    const propDelInv = (await executeAiTool(
+      'propose_delete_record',
+      JSON.stringify({ entity_type: 'invoice', entity_id: directThird.receipt.invoice_id }),
+      delCtx
+    )) as { status?: string; action_id?: string };
+    assert.equal(propDelInv.status, 'confirmation_required');
+    assert.ok(propDelInv.action_id);
+    assert.ok(
+      delCtx.uiBlocks.some(
+        (b) => b.type === 'confirm_action' && b.action_type === 'delete_record' && b.variant === 'danger'
+      )
+    );
+
+    // Same-turn execute_confirmed_action MUST be blocked even with "yes confirm" text
+    const blockedSameTurn = (await executeAiTool(
+      'execute_confirmed_action',
+      JSON.stringify({ action_id: propDelInv.action_id }),
+      delCtx
+    )) as { error?: string };
+    assert.ok(blockedSameTurn.error, 'Same-turn auto-delete MUST be blocked');
+
+    // Cross-tenant confirm attempt MUST fail under RLS
+    await assert.rejects(
+      () => executePendingAiAction({ userId: userB, actionId: propDelInv.action_id! }),
+      /not found|unauthorized/i
+    );
+
+    // Legitimate second-step confirmation executes soft-delete
+    const confirmedDelInv = await executePendingAiAction({
+      userId: userA,
+      actionId: propDelInv.action_id!,
+    });
+    assert.equal(confirmedDelInv.ok, true);
+    assert.equal(confirmedDelInv.receipt.action_type, 'delete_record');
+    const [softDelCheck] = await queryAsTenant<{ is_deleted: boolean }>(
+      userA,
+      (txn) => txn`SELECT is_deleted FROM invoices WHERE id = ${directThird.receipt.invoice_id!}::uuid`
+    );
+    assert.equal(softDelCheck.is_deleted, true);
+
+    // Product & customer delete confirmation check
+    const tempProdId = randomUUID();
+    const tempCustId = randomUUID();
+    await runAsTenant(userA, (txn) => [
+      txn`INSERT INTO product_rates (id, user_id, name, rate, mrp, hsn) VALUES (${tempProdId}::uuid, ${userA}::uuid, 'Delete Me Prod', 50, 60, '3307')`,
+      txn`INSERT INTO customers (id, user_id, name) VALUES (${tempCustId}::uuid, ${userA}::uuid, 'Delete Me Cust')`,
+    ]);
+    const propDelProd = (await executeAiTool(
+      'propose_delete_record',
+      JSON.stringify({ entity_type: 'product', query: 'Delete Me Prod' }),
+      delCtx
+    )) as { action_id: string };
+    await executePendingAiAction({ userId: userA, actionId: propDelProd.action_id });
+    const propDelCust = (await executeAiTool(
+      'propose_delete_record',
+      JSON.stringify({ entity_type: 'customer', query: 'Delete Me Cust' }),
+      delCtx
+    )) as { action_id: string };
+    await executePendingAiAction({ userId: userA, actionId: propDelCust.action_id });
+    const [prodGone, custGone] = await runAsTenant(userA, (txn) => [
+      txn`SELECT id FROM product_rates WHERE id = ${tempProdId}::uuid`,
+      txn`SELECT id FROM customers WHERE id = ${tempCustId}::uuid`,
+    ]);
+    assert.equal(prodGone.length, 0);
+    assert.equal(custGone.length, 0);
+    console.log('   ✅ Test 12: Mandatory Delete Confirmation (soft-delete invoice, product, customer, same-turn guard & RLS) verified');
+
+    // 13. Smart Long-Term vs Short-Term User Memory + RLS + Expiry + Stock Preference Persistence
+    const memCtx: ToolExecutionContext = {
+      userId: userA,
+      conversationId: directConvId,
+      draft: createEmptyAiDraft(),
+      uiBlocks: [],
+      syncTopics: new Set<string>(),
+      lastUserMessage: 'Remember never check stock while billing',
+    };
+    const saveLongRes = (await executeAiTool(
+      'manage_user_memory',
+      JSON.stringify({
+        action: 'save',
+        scope: 'long_term',
+        memory_key: 'ignore_stock_during_billing',
+        memory_value: 'Do not use stock as a factor while billing',
+        ignore_stock: true,
+      }),
+      memCtx
+    )) as { status: string; applied_to_current_draft: boolean };
+    assert.equal(saveLongRes.status, 'saved');
+    assert.equal(saveLongRes.applied_to_current_draft, true);
+    assert.equal(memCtx.draft.ignore_stock, true);
+
+    // Resetting draft or creating a new draft automatically inherits ignore_stock: true!
+    const resetRes = (await executeAiTool('reset_draft', '{}', memCtx)) as { draft: { ignore_stock: boolean } };
+    assert.equal(resetRes.draft.ignore_stock, true);
+
+    // Billing 100 qty of Amsul (even though stock_qty is 3!) succeeds with NO stock warning and NO deduction!
+    const [amsulBeforeIgnore] = await queryAsTenant<{ stock_qty: number }>(
+      userA,
+      (txn) => txn`SELECT stock_qty FROM product_rates WHERE id = ${amsulId}::uuid`
+    );
+    await executeAiTool('set_draft_customer', JSON.stringify({ customer_name: 'Ram Enterprises' }), memCtx);
+    const bigQtyRes = (await executeAiTool(
+      'upsert_draft_item',
+      JSON.stringify({ action: 'add', item_name: 'Amsul', quantity: 100 }),
+      memCtx
+    )) as { item: { stock_warning?: string | null } };
+    assert.equal(bigQtyRes.item.stock_warning ?? null, null);
+    await executeSaveInvoiceFromDraft({ userId: userA, draft: memCtx.draft, conversationId: directConvId });
+    const [amsulAfterIgnore] = await queryAsTenant<{ stock_qty: number }>(
+      userA,
+      (txn) => txn`SELECT stock_qty FROM product_rates WHERE id = ${amsulId}::uuid`
+    );
+    assert.equal(Number(amsulAfterIgnore.stock_qty), Number(amsulBeforeIgnore.stock_qty));
+
+    // Short-term note + transient noise rejection + RLS + expiration check
+    await executeAiTool(
+      'manage_user_memory',
+      JSON.stringify({
+        action: 'save',
+        scope: 'short_term',
+        memory_key: 'adinath_discount_note',
+        memory_value: 'Adinath Super Market usually asks for 5% discount',
+        ttl_days: 7,
+      }),
+      memCtx
+    );
+    const userAMems = await getActiveUserMemories(userA);
+    const userBMems = await getActiveUserMemories(userB);
+    assert.equal(userAMems.length, 2);
+    assert.equal(userBMems.length, 0);
+
+    // Expired short-term note is filtered out cleanly
+    await sql`
+      UPDATE ai_user_memories
+      SET expires_at = NOW() - INTERVAL '1 hour'
+      WHERE user_id = ${userA}::uuid AND memory_key = 'adinath_discount_note'
+    `;
+    const activeAfterExpiry = await getActiveUserMemories(userA);
+    assert.equal(activeAfterExpiry.some((m) => m.memory_key === 'adinath_discount_note'), false);
+    assert.equal(activeAfterExpiry.some((m) => m.memory_key === 'ignore_stock_during_billing'), true);
+
+    await assert.rejects(
+      () =>
+        saveUserMemory(userA, {
+          scope: 'long_term',
+          memory_key: 'inv_334',
+          memory_value: 'INV-334',
+        }),
+      /transient/i
+    );
+    console.log('   ✅ Test 13: Smart Long-Term vs Short-Term Memory, Stock Ignore Persistence, Expiry & RLS verified');
+
     // 10. Live Groq LLM end-to-end tool-calling & streaming workflow
     if (process.env.GROQ_API_KEY) {
       console.log('   🤖 Running live Groq multi-turn conversational workflow...');
@@ -321,6 +536,7 @@ async function main() {
 
     console.log('\n🎉 All Billing 2.0 AI & Multi-Tenant DB workflow tests passed!');
   } finally {
+    await sql`DELETE FROM ai_user_memories WHERE user_id IN (${userA}::uuid, ${userB}::uuid)`;
     await sql`DELETE FROM ai_audit_logs WHERE user_id IN (${userA}::uuid, ${userB}::uuid)`;
     await sql`DELETE FROM ai_messages WHERE user_id IN (${userA}::uuid, ${userB}::uuid)`;
     await sql`DELETE FROM ai_conversations WHERE user_id IN (${userA}::uuid, ${userB}::uuid)`;

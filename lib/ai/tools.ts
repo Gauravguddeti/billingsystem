@@ -4,6 +4,12 @@ import { queryAsTenant, runAsTenant } from '@/lib/db';
 import { isPositiveIntId, isUuid } from '@/lib/api-auth';
 import { createEmptyAiDraft, recalculateAiDraft } from '@/lib/ai/draft-utils';
 import { executePendingAiAction } from '@/lib/ai/confirm-executor';
+import {
+  applyMemoriesToDraft,
+  deleteUserMemory,
+  getActiveUserMemories,
+  saveUserMemory,
+} from '@/lib/ai/memory';
 import { AiDraftItem, AiInvoiceDraft, AiUiBlock } from '@/lib/ai/types';
 
 export interface ToolExecutionContext {
@@ -13,6 +19,8 @@ export interface ToolExecutionContext {
   uiBlocks: AiUiBlock[];
   syncTopics: Set<string>;
   lastUserMessage: string;
+  priorPendingActions?: Map<string, string>;
+  createdActionIdsInTurn?: Set<string>;
 }
 
 const VALID_UNITS = new Map<string, string>([
@@ -231,10 +239,10 @@ export const AI_TOOL_DEFINITIONS: ChatCompletionTool[] = [
       parameters: {
         type: 'object',
         properties: {
-          customer_id: { type: 'string' },
-          customer_name: { type: 'string' },
-          create_new_if_missing: { type: 'boolean' },
-          apply_previous_discount: { type: 'boolean' },
+          customer_id: { type: ['string', 'null'] },
+          customer_name: { type: ['string', 'null'] },
+          create_new_if_missing: { type: ['boolean', 'null'] },
+          apply_previous_discount: { type: ['boolean', 'null'] },
         },
       },
     },
@@ -248,16 +256,16 @@ export const AI_TOOL_DEFINITIONS: ChatCompletionTool[] = [
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['add', 'update', 'remove'] },
-          product_id: { type: 'string' },
+          product_id: { type: ['string', 'null'] },
           item_name: { type: 'string' },
-          quantity: { type: 'number' },
-          unit: { type: 'string' },
-          rate: { type: 'number' },
-          mrp: { type: 'number' },
-          discount: { type: 'number' },
-          discount_amount: { type: 'number' },
-          free_qty: { type: 'number' },
-          bypass_stock_check: { type: 'boolean' },
+          quantity: { type: ['number', 'null'] },
+          unit: { type: ['string', 'null'] },
+          rate: { type: ['number', 'null'] },
+          mrp: { type: ['number', 'null'] },
+          discount: { type: ['number', 'null'] },
+          discount_amount: { type: ['number', 'null'] },
+          free_qty: { type: ['number', 'null'] },
+          bypass_stock_check: { type: ['boolean', 'null'] },
         },
         required: ['action', 'item_name'],
       },
@@ -271,14 +279,14 @@ export const AI_TOOL_DEFINITIONS: ChatCompletionTool[] = [
       parameters: {
         type: 'object',
         properties: {
-          tax_inclusive: { type: 'boolean' },
-          discount: { type: 'number' },
-          discount_amount: { type: 'number' },
-          date: { type: 'string' },
-          type: { type: 'string', enum: ['invoice', 'credit_note'] },
-          business_id: { type: 'string' },
-          category_id: { type: 'string' },
-          ignore_stock: { type: 'boolean' },
+          tax_inclusive: { type: ['boolean', 'null'] },
+          discount: { type: ['number', 'null'] },
+          discount_amount: { type: ['number', 'null'] },
+          date: { type: ['string', 'null'] },
+          type: { type: ['string', 'null'], enum: ['invoice', 'credit_note', null] },
+          business_id: { type: ['string', 'null'] },
+          category_id: { type: ['string', 'null'] },
+          ignore_stock: { type: ['boolean', 'null'] },
         },
       },
     },
@@ -299,12 +307,12 @@ export const AI_TOOL_DEFINITIONS: ChatCompletionTool[] = [
       parameters: {
         type: 'object',
         properties: {
-          product_id: { type: 'string' },
-          product_name: { type: 'string' },
-          new_rate: { type: 'number' },
-          new_mrp: { type: 'number' },
-          new_unit: { type: 'string' },
-          new_stock_qty: { type: 'number' },
+          product_id: { type: ['string', 'null'] },
+          product_name: { type: ['string', 'null'] },
+          new_rate: { type: ['number', 'null'] },
+          new_mrp: { type: ['number', 'null'] },
+          new_unit: { type: ['string', 'null'] },
+          new_stock_qty: { type: ['number', 'null'] },
         },
       },
     },
@@ -316,7 +324,7 @@ export const AI_TOOL_DEFINITIONS: ChatCompletionTool[] = [
       description: 'Propose saving the active invoice draft (renders Save confirmation card).',
       parameters: {
         type: 'object',
-        properties: { notes: { type: 'string' } },
+        properties: { notes: { type: ['string', 'null'] } },
       },
     },
   },
@@ -328,13 +336,51 @@ export const AI_TOOL_DEFINITIONS: ChatCompletionTool[] = [
       parameters: {
         type: 'object',
         properties: {
-          invoice_id: { type: 'string' },
-          invoice_number: { type: 'string' },
+          invoice_id: { type: ['string', 'null'] },
+          invoice_number: { type: ['string', 'null'] },
           payment_status: { type: 'string', enum: ['paid', 'partial', 'unpaid'] },
-          amount_paid: { type: 'number' },
-          payment_notes: { type: 'string' },
+          amount_paid: { type: ['number', 'null'] },
+          payment_notes: { type: ['string', 'null'] },
         },
         required: ['payment_status'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'propose_delete_record',
+      description:
+        'Propose deleting an invoice (soft-delete), product, or customer. Always renders a red confirmation card first.',
+      parameters: {
+        type: 'object',
+        properties: {
+          entity_type: { type: 'string', enum: ['invoice', 'product', 'customer'] },
+          entity_id: { type: ['string', 'null'] },
+          query: { type: ['string', 'null'] },
+        },
+        required: ['entity_type'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'manage_user_memory',
+      description:
+        'Save or forget a user billing preference (long_term global rule or short_term decaying note).',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['save', 'forget'] },
+          scope: { type: ['string', 'null'], enum: ['long_term', 'short_term', null] },
+          memory_key: { type: 'string' },
+          memory_value: { type: ['string', 'null'] },
+          ignore_stock: { type: ['boolean', 'null'] },
+          default_tax_inclusive: { type: ['boolean', 'null'] },
+          ttl_days: { type: ['number', 'null'] },
+        },
+        required: ['action', 'memory_key'],
       },
     },
   },
@@ -345,7 +391,7 @@ export const AI_TOOL_DEFINITIONS: ChatCompletionTool[] = [
       description: 'Execute the latest pending action ONLY after explicit user confirmation.',
       parameters: {
         type: 'object',
-        properties: { action_id: { type: 'string' } },
+        properties: { action_id: { type: ['string', 'null'] } },
       },
     },
   },
@@ -939,7 +985,7 @@ export async function executeAiTool(
 
       const finalUnit = requestedUnit || existingItem?.unit || configuredUnit;
       const finalQty =
-        args.quantity !== undefined
+        args.quantity !== undefined && args.quantity !== null
           ? Math.max(0.01, Number(args.quantity) || 1)
           : existingItem?.quantity || 1;
       const catalogRate = matchedProd ? Number(matchedProd.rate || 0) : 0;
@@ -950,7 +996,7 @@ export async function executeAiTool(
             ? existingItem.rate
             : catalogRate;
       const finalMrp =
-        args.mrp !== undefined
+        args.mrp !== undefined && args.mrp !== null
           ? Math.max(0, Number(args.mrp) || 0)
           : matchedProd
             ? Number(matchedProd.mrp || 0)
@@ -989,15 +1035,15 @@ export async function executeAiTool(
         rate: finalRate,
         mrp: finalMrp,
         discount:
-          args.discount !== undefined
+          args.discount !== undefined && args.discount !== null
             ? Math.max(0, Math.min(100, Number(args.discount) || 0))
             : existingItem?.discount || 0,
         discount_amount:
-          args.discount_amount !== undefined
+          args.discount_amount !== undefined && args.discount_amount !== null
             ? Math.max(0, Number(args.discount_amount) || 0)
             : existingItem?.discount_amount || 0,
         free_qty:
-          args.free_qty !== undefined
+          args.free_qty !== undefined && args.free_qty !== null
             ? Math.max(0, Number(args.free_qty) || 0)
             : existingItem?.free_qty || 0,
         free_unit: existingItem?.free_unit || finalUnit,
@@ -1083,16 +1129,19 @@ export async function executeAiTool(
 
     case 'update_draft_settings': {
       if (ctx.draft.saved_invoice_id) {
-        ctx.draft = createEmptyAiDraft();
+        ctx.draft = applyMemoriesToDraft(
+          createEmptyAiDraft(),
+          await getActiveUserMemories(ctx.userId)
+        );
       }
-      if (args.tax_inclusive !== undefined) {
+      if (args.tax_inclusive !== undefined && args.tax_inclusive !== null) {
         ctx.draft.tax_inclusive = Boolean(args.tax_inclusive);
       }
-      if (args.discount !== undefined) {
+      if (args.discount !== undefined && args.discount !== null) {
         ctx.draft.discount = Math.max(0, Math.min(100, Number(args.discount) || 0));
         if (ctx.draft.discount > 0) ctx.draft.discount_amount = 0;
       }
-      if (args.discount_amount !== undefined) {
+      if (args.discount_amount !== undefined && args.discount_amount !== null) {
         ctx.draft.discount_amount = Math.max(0, Number(args.discount_amount) || 0);
         if (ctx.draft.discount_amount > 0) ctx.draft.discount = 0;
       }
@@ -1102,7 +1151,7 @@ export async function executeAiTool(
       if (args.type === 'credit_note' || args.type === 'invoice') {
         ctx.draft.type = args.type;
       }
-      if (args.ignore_stock !== undefined) {
+      if (args.ignore_stock !== undefined && args.ignore_stock !== null) {
         ctx.draft.ignore_stock = Boolean(args.ignore_stock);
       }
       if (args.business_id !== undefined && isPositiveIntId(String(args.business_id))) {
@@ -1137,7 +1186,8 @@ export async function executeAiTool(
     }
 
     case 'reset_draft': {
-      ctx.draft = createEmptyAiDraft();
+      const memories = await getActiveUserMemories(ctx.userId);
+      ctx.draft = applyMemoriesToDraft(createEmptyAiDraft(), memories);
       await persistDraft(ctx);
       return { status: 'reset', draft: ctx.draft };
     }
@@ -1404,6 +1454,278 @@ export async function executeAiTool(
       return { status: 'confirmation_required', action_id: actionId, invoice: inv };
     }
 
+    case 'propose_delete_record': {
+      const entityType = String(args.entity_type || '').trim().toLowerCase();
+      if (!['invoice', 'product', 'customer'].includes(entityType)) {
+        return { error: 'entity_type must be invoice, product, or customer.' };
+      }
+
+      const entityId = typeof args.entity_id === 'string' ? args.entity_id.trim() : '';
+      const q = typeof args.query === 'string' ? args.query.trim() : '';
+
+      if (!entityId && !q) {
+        return { error: `Specify which ${entityType} name, number, or ID you want to delete.` };
+      }
+
+      let matches: Array<Record<string, unknown>> = [];
+      if (entityType === 'invoice') {
+        matches =
+          entityId && isUuid(entityId)
+            ? await queryAsTenant(
+                ctx.userId,
+                (txn) => txn`
+                  SELECT id, invoice_number, customer_name, date::text AS date, grand_total, COALESCE(payment_status, 'unpaid') AS payment_status
+                  FROM invoices
+                  WHERE id = ${entityId}::uuid AND user_id = ${ctx.userId}::uuid AND COALESCE(is_deleted, false) = false
+                  LIMIT 1
+                `
+              )
+            : await queryAsTenant(
+                ctx.userId,
+                (txn) => txn`
+                  SELECT id, invoice_number, customer_name, date::text AS date, grand_total, COALESCE(payment_status, 'unpaid') AS payment_status
+                  FROM invoices
+                  WHERE user_id = ${ctx.userId}::uuid
+                    AND COALESCE(is_deleted, false) = false
+                    AND (
+                      LOWER(TRIM(invoice_number)) = LOWER(TRIM(${q}))
+                      OR invoice_number ILIKE ${`%${q}%`}
+                      OR customer_name ILIKE ${`%${q}%`}
+                    )
+                  ORDER BY
+                    (LOWER(TRIM(invoice_number)) = LOWER(TRIM(${q}))) DESC,
+                    date DESC,
+                    created_at DESC
+                  LIMIT 6
+                `
+              );
+      } else if (entityType === 'product') {
+        matches =
+          entityId && isUuid(entityId)
+            ? await queryAsTenant(
+                ctx.userId,
+                (txn) => txn`
+                  SELECT id, name, rate, mrp, COALESCE(unit, 'Pcs') AS unit, stock_qty
+                  FROM product_rates
+                  WHERE id = ${entityId}::uuid AND user_id = ${ctx.userId}::uuid
+                  LIMIT 1
+                `
+              )
+            : await queryAsTenant(
+                ctx.userId,
+                (txn) => txn`
+                  SELECT id, name, rate, mrp, COALESCE(unit, 'Pcs') AS unit, stock_qty
+                  FROM product_rates
+                  WHERE user_id = ${ctx.userId}::uuid
+                    AND (
+                      LOWER(TRIM(name)) = LOWER(TRIM(${q}))
+                      OR name ILIKE ${`%${q}%`}
+                      OR hsn ILIKE ${`%${q}%`}
+                    )
+                  ORDER BY (LOWER(TRIM(name)) = LOWER(TRIM(${q}))) DESC, name ASC
+                  LIMIT 6
+                `
+              );
+      } else {
+        matches =
+          entityId && isUuid(entityId)
+            ? await queryAsTenant(
+                ctx.userId,
+                (txn) => txn`
+                  SELECT id, name, phone, address, gstin
+                  FROM customers
+                  WHERE id = ${entityId}::uuid AND user_id = ${ctx.userId}::uuid
+                  LIMIT 1
+                `
+              )
+            : await queryAsTenant(
+                ctx.userId,
+                (txn) => txn`
+                  SELECT id, name, phone, address, gstin
+                  FROM customers
+                  WHERE user_id = ${ctx.userId}::uuid
+                    AND (
+                      LOWER(TRIM(name)) = LOWER(TRIM(${q}))
+                      OR name ILIKE ${`%${q}%`}
+                      OR phone ILIKE ${`%${q}%`}
+                    )
+                  ORDER BY (LOWER(TRIM(name)) = LOWER(TRIM(${q}))) DESC, name ASC
+                  LIMIT 6
+                `
+              );
+      }
+
+      if (matches.length === 0) {
+        return { error: `No active ${entityType} matched "${entityId || q}".` };
+      }
+
+      // Narrow to exact match if unique exact label matches
+      const exactMatches =
+        entityType === 'invoice'
+          ? matches.filter(
+              (m) => String(m.invoice_number || '').trim().toLowerCase() === q.toLowerCase()
+            )
+          : matches.filter((m) => String(m.name || '').trim().toLowerCase() === q.toLowerCase());
+
+      if (matches.length > 1 && exactMatches.length !== 1) {
+        ctx.uiBlocks.push({
+          type: 'candidate_picker',
+          entity: entityType as 'invoice' | 'product' | 'customer',
+          prompt: `Multiple ${entityType}s match "${q}". Select which one to delete:`,
+          candidates: matches.map((m) => ({
+            id: String(m.id),
+            label:
+              entityType === 'invoice'
+                ? `${m.invoice_number} — ${m.customer_name}`
+                : String(m.name),
+            detail:
+              entityType === 'invoice'
+                ? `${m.date} • ₹${Number(m.grand_total).toFixed(2)} • ${String(m.payment_status).toUpperCase()}`
+                : entityType === 'product'
+                  ? `Rate ₹${Number(m.rate).toFixed(2)}/${m.unit} • Stock ${m.stock_qty ?? 'N/A'}`
+                  : String(m.phone || m.address || 'Customer profile'),
+            selectValue: `Prepare delete confirmation for ${entityType} id "${m.id}"`,
+          })),
+        });
+        return { status: 'needs_clarification', candidates: matches };
+      }
+
+      const target = exactMatches.length === 1 ? exactMatches[0] : matches[0];
+      const targetId = String(target.id);
+      const label =
+        entityType === 'invoice'
+          ? `${String(target.invoice_number)} — ${String(target.customer_name)}`
+          : String(target.name);
+
+      const actionId = await logAuditEvent({
+        userId: ctx.userId,
+        conversationId: ctx.conversationId,
+        actionName: 'delete_record',
+        riskTier: 'write',
+        entityType,
+        entityId: targetId,
+        summary: `Delete ${entityType}: ${label}`,
+        status: 'pending',
+        argsJson: {
+          entity_type: entityType,
+          entity_id: targetId,
+          entity_label: label,
+        },
+      });
+      ctx.createdActionIdsInTurn?.add(actionId);
+
+      const details =
+        entityType === 'invoice'
+          ? [
+              { label: 'Invoice', value: String(target.invoice_number) },
+              { label: 'Customer', value: String(target.customer_name) },
+              { label: 'Date / Total', value: `${String(target.date)} • ₹${Number(target.grand_total).toFixed(2)}` },
+              { label: 'Safety', value: 'Soft-delete (GST numbering stays intact)' },
+            ]
+          : entityType === 'product'
+            ? [
+                { label: 'Product', value: String(target.name) },
+                { label: 'Rate / Unit', value: `₹${Number(target.rate).toFixed(2)} / ${String(target.unit)}` },
+                { label: 'Stock', value: target.stock_qty !== null && target.stock_qty !== undefined ? String(target.stock_qty) : 'Untracked' },
+                { label: 'Impact', value: 'Removed from catalog (historical bills kept)' },
+              ]
+            : [
+                { label: 'Customer', value: String(target.name) },
+                { label: 'Phone', value: String(target.phone || '—') },
+                { label: 'Address', value: String(target.address || '—') },
+                { label: 'Impact', value: 'Removed from directory (historical bills kept)' },
+              ];
+
+      const confirmLabels: Record<string, string> = {
+        invoice: 'Confirm Delete Invoice',
+        product: 'Confirm Delete Product',
+        customer: 'Confirm Delete Customer',
+      };
+
+      ctx.uiBlocks.push({
+        type: 'confirm_action',
+        action_id: actionId,
+        idempotency_key: actionId,
+        action_type: 'delete_record',
+        title: `Delete ${entityType.charAt(0).toUpperCase() + entityType.slice(1)}?`,
+        summary: `Confirm permanent action on ${label}. Please verify before proceeding.`,
+        details,
+        confirm_label: confirmLabels[entityType],
+        variant: 'danger',
+      });
+
+      return {
+        status: 'confirmation_required',
+        action_id: actionId,
+        entity_type: entityType,
+        target: label,
+      };
+    }
+
+    case 'manage_user_memory': {
+      const action = String(args.action || 'save').toLowerCase();
+      const scope = args.scope === 'short_term' ? 'short_term' : 'long_term';
+      const memoryKey = typeof args.memory_key === 'string' ? args.memory_key.trim() : '';
+      if (!memoryKey) {
+        return { error: 'memory_key is required.' };
+      }
+
+      if (action === 'forget') {
+        const removed = await deleteUserMemory(ctx.userId, {
+          scope: args.scope === 'long_term' || args.scope === 'short_term' ? scope : undefined,
+          memory_key: memoryKey,
+        });
+        if (/ignore_stock|skip_stock|stock/.test(memoryKey.toLowerCase())) {
+          ctx.draft.ignore_stock = false;
+          await persistDraft(ctx);
+        }
+        ctx.syncTopics.add('ai_memories');
+        return { status: removed ? 'forgotten' : 'not_found', memory_key: memoryKey };
+      }
+
+      const memoryValue =
+        typeof args.memory_value === 'string' ? args.memory_value.trim() : '';
+      const structured: Record<string, unknown> = {};
+      if (typeof args.ignore_stock === 'boolean') {
+        structured.ignore_stock = args.ignore_stock;
+      }
+      if (typeof args.default_tax_inclusive === 'boolean') {
+        structured.default_tax_inclusive = args.default_tax_inclusive;
+      }
+
+      const saved = await saveUserMemory(ctx.userId, {
+        scope,
+        memory_key: memoryKey,
+        memory_value: memoryValue,
+        structured_json: structured,
+        ttl_days: args.ttl_days !== undefined ? Number(args.ttl_days) : undefined,
+      });
+
+      let appliedToDraft = false;
+      if (typeof saved.structured_json?.ignore_stock === 'boolean') {
+        ctx.draft.ignore_stock = saved.structured_json.ignore_stock;
+        appliedToDraft = true;
+      }
+      if (
+        typeof saved.structured_json?.default_tax_inclusive === 'boolean' &&
+        ctx.draft.items.length === 0
+      ) {
+        ctx.draft.tax_inclusive = saved.structured_json.default_tax_inclusive;
+        appliedToDraft = true;
+      }
+      if (appliedToDraft) {
+        ctx.draft = recalculateAiDraft(ctx.draft);
+        await persistDraft(ctx);
+      }
+
+      ctx.syncTopics.add('ai_memories');
+      return {
+        status: 'saved',
+        memory: saved,
+        applied_to_current_draft: appliedToDraft,
+      };
+    }
+
     case 'execute_confirmed_action': {
       if (!isAffirmativeConfirmation(ctx.lastUserMessage)) {
         return {
@@ -1413,11 +1735,12 @@ export async function executeAiTool(
       }
 
       let actionId = typeof args.action_id === 'string' ? args.action_id.trim() : '';
+      let targetActionName = '';
       if (!actionId || !isUuid(actionId)) {
-        const latest = await queryAsTenant<{ id: string }>(
+        const latest = await queryAsTenant<{ id: string; action_name: string }>(
           ctx.userId,
           (txn) => txn`
-            SELECT id FROM ai_audit_logs
+            SELECT id, action_name FROM ai_audit_logs
             WHERE user_id = ${ctx.userId}::uuid
               AND conversation_id = ${ctx.conversationId}::uuid
               AND status = 'pending'
@@ -1429,6 +1752,29 @@ export async function executeAiTool(
           return { error: 'No pending action awaiting confirmation was found in this conversation.' };
         }
         actionId = latest[0].id;
+        targetActionName = String(latest[0].action_name);
+      } else {
+        const meta = await queryAsTenant<{ action_name: string }>(
+          ctx.userId,
+          (txn) => txn`
+            SELECT action_name FROM ai_audit_logs
+            WHERE id = ${actionId}::uuid AND user_id = ${ctx.userId}::uuid
+            LIMIT 1
+          `
+        );
+        targetActionName = meta[0] ? String(meta[0].action_name) : '';
+      }
+
+      // Mandatory 2-step safety gate for delete_record: NEVER auto-delete in the same turn it was proposed
+      if (
+        targetActionName === 'delete_record' &&
+        (ctx.createdActionIdsInTurn?.has(actionId) ||
+          (ctx.priorPendingActions && !ctx.priorPendingActions.has(actionId)))
+      ) {
+        return {
+          error:
+            'Deletion requires explicit confirmation in a separate message or by clicking the red Confirm Delete button first.',
+        };
       }
 
       const outcome = await executePendingAiAction({ userId: ctx.userId, actionId });

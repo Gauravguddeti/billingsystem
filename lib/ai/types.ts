@@ -67,7 +67,7 @@ export type AiUiBlock =
     }
   | {
       type: 'candidate_picker';
-      entity: 'customer' | 'product';
+      entity: 'customer' | 'product' | 'invoice';
       prompt: string;
       candidates: Array<{
         id: string;
@@ -92,7 +92,7 @@ export type AiUiBlock =
       type: 'confirm_action';
       action_id: string;
       idempotency_key: string;
-      action_type: 'update_product' | 'save_invoice' | 'record_payment';
+      action_type: 'update_product' | 'save_invoice' | 'record_payment' | 'delete_record';
       title: string;
       summary: string;
       details: Array<{ label: string; value: string }>;
@@ -123,6 +123,21 @@ export interface AiConversationSummary {
   id: string;
   title: string;
   draft_json: AiInvoiceDraft;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AiMemoryScope = 'long_term' | 'short_term';
+
+export interface AiUserMemory {
+  id: string;
+  scope: AiMemoryScope;
+  memory_key: string;
+  memory_value: string;
+  structured_json: Record<string, unknown>;
+  confidence: string;
+  last_used_at: string;
+  expires_at: string | null;
   created_at: string;
   updated_at: string;
 }

@@ -179,15 +179,53 @@ export class GroqAiProvider implements AiProvider {
         lastErr = err;
         if (signal?.aborted) throw err;
 
-        const errObj = err as { status?: number; headers?: Headers };
-        const status = Number(errObj?.status || 0);
+        const errObj = err as {
+          status?: number;
+          headers?: Headers;
+          error?: { code?: string; status_code?: number; failed_generation?: string };
+        };
+        const status = Number(errObj?.status || errObj?.error?.status_code || 0);
+        const errCode = errObj?.error?.code;
+
+        // Recover valid JSON tool calls when a model fails strict schema checking on optional nulls
+        if (errCode === 'tool_use_failed' && errObj.error?.failed_generation && tools?.length) {
+          try {
+            const parsed = JSON.parse(errObj.error.failed_generation) as {
+              name?: string;
+              arguments?: unknown;
+            };
+            if (
+              parsed?.name &&
+              tools.some((t) => t.type === 'function' && t.function?.name === parsed.name)
+            ) {
+              const serializedArgs =
+                typeof parsed.arguments === 'string'
+                  ? parsed.arguments
+                  : JSON.stringify(parsed.arguments ?? {});
+              return {
+                content: '',
+                toolCalls: [
+                  {
+                    id: `rec_${Date.now()}`,
+                    name: parsed.name,
+                    arguments: serializedArgs,
+                  },
+                ],
+              };
+            }
+          } catch {
+            // Fall through to model fallback retry
+          }
+        }
+
         const retryHeader = errObj?.headers?.get?.('retry-after');
         const retrySec = retryHeader ? Number(retryHeader) : NaN;
         if (status === 429 && Number.isFinite(retrySec) && retrySec > 0) {
           minRetryAfterSec = Math.min(minRetryAfterSec, retrySec);
         }
 
-        const isRetriable = status === 404 || status === 429 || status === 503;
+        const isRetriable =
+          status === 404 || status === 429 || status === 503 || errCode === 'tool_use_failed';
         if (!isRetriable) throw err;
       }
     }

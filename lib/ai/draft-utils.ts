@@ -4,7 +4,28 @@ import {
   numberToWords,
   recalculateInvoiceTotals,
 } from '@/lib/invoice-utils';
-import { AiDraftItem, AiInvoiceDraft } from '@/lib/ai/types';
+import { AiDraftItem, AiInvoiceDraft, AiUserMemory } from '@/lib/ai/types';
+
+export function applyMemoriesToDraft(
+  draft: AiInvoiceDraft,
+  memories: AiUserMemory[]
+): AiInvoiceDraft {
+  if (!memories.length) return draft;
+  let next = { ...draft };
+
+  for (const mem of memories) {
+    if (mem.scope !== 'long_term') continue;
+    const s = mem.structured_json || {};
+    if (typeof s.ignore_stock === 'boolean') {
+      next = { ...next, ignore_stock: s.ignore_stock };
+    }
+    if (typeof s.default_tax_inclusive === 'boolean' && next.items.length === 0) {
+      next = { ...next, tax_inclusive: s.default_tax_inclusive };
+    }
+  }
+
+  return next;
+}
 
 export function createEmptyAiDraft(defaultDate?: string): AiInvoiceDraft {
   return {

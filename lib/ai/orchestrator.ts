@@ -3,6 +3,7 @@ import type { ChatCompletionMessageParam } from 'groq-sdk/resources/chat/complet
 import { queryAsTenant, runAsTenant } from '@/lib/db';
 import { isUuid } from '@/lib/api-auth';
 import { createEmptyAiDraft, normalizeAiDraft } from '@/lib/ai/draft-utils';
+import { applyMemoriesToDraft, getActiveUserMemories } from '@/lib/ai/memory';
 import { createAiProvider, AiProvider } from '@/lib/ai/provider';
 import { buildAiSystemPrompt } from '@/lib/ai/system-prompt';
 import { AI_TOOL_DEFINITIONS, executeAiTool, ToolExecutionContext } from '@/lib/ai/tools';
@@ -42,8 +43,25 @@ const TOOL_LABELS: Record<string, string> = {
   propose_update_product: 'Preparing product rate confirmation...',
   propose_save_invoice: 'Preparing final invoice summary...',
   propose_record_payment: 'Preparing payment confirmation...',
+  propose_delete_record: 'Preparing delete confirmation...',
+  manage_user_memory: 'Updating assistant memory...',
   execute_confirmed_action: 'Executing confirmed update...',
 };
+
+function isPureAffirmativeConfirmation(msg: string): boolean {
+  const normalized = msg.trim().toLowerCase().replace(/[.!?]+$/g, '');
+  if (!normalized || normalized.length > 80) return false;
+  if (
+    /\d|[%₹]|\b(with|and|also|but|except|change|edit|modify|instead|cancel|no|not|don't|dont|wait|add|remove|different|discount|rate|qty|quantity)\b/i.test(
+      normalized
+    )
+  ) {
+    return false;
+  }
+  return /^(yes|yeah|yep|yup|confirm|save|save it|save the invoice|save invoice|go ahead|proceed|ok|okay|do it|sure|update|update it|delete|delete it|approved|apply it)\b/.test(
+    normalized
+  );
+}
 
 export async function runAiConversationTurn(params: {
   userId: string;
@@ -73,9 +91,10 @@ export async function runAiConversationTurn(params: {
   }
 
   // 1. Resolve or create conversation
+  const initialMemories = await getActiveUserMemories(userId);
   let conversationId = requestedConvId && isUuid(requestedConvId) ? requestedConvId : '';
   let conversationTitle = 'New Conversation';
-  let draft = createEmptyAiDraft();
+  let draft = applyMemoriesToDraft(createEmptyAiDraft(), initialMemories);
 
   if (conversationId) {
     const convRows = await queryAsTenant<{
@@ -156,6 +175,10 @@ export async function runAiConversationTurn(params: {
 
   const orderedHistory = [...recentMsgs].reverse();
 
+  const priorPendingActions = new Map<string, string>(
+    pendingRows.map((p) => [String(p.id), String(p.action_name)])
+  );
+
   const ctx: ToolExecutionContext = {
     userId,
     conversationId,
@@ -163,6 +186,8 @@ export async function runAiConversationTurn(params: {
     uiBlocks: [],
     syncTopics: new Set<string>(),
     lastUserMessage: trimmedMsg,
+    priorPendingActions,
+    createdActionIdsInTurn: new Set<string>(),
   };
 
   const pendingActions = pendingRows.map((p) => ({
@@ -178,6 +203,7 @@ export async function runAiConversationTurn(params: {
         draft: ctx.draft,
         pendingActions,
         activeRoute,
+        memories: initialMemories,
       }),
     },
     ...orderedHistory.map((m) => ({
@@ -186,12 +212,42 @@ export async function runAiConversationTurn(params: {
     })),
   ];
 
-  // 3. Tool-calling orchestration loop
+  // 3. Deterministic execution when user purely confirms a prior pending action, else LLM tool loop
   let finalAssistantText = '';
   const executedToolsSummary: Array<{ name: string; status: string }> = [];
   const MAX_ROUNDS = 6;
 
-  for (let round = 0; round < MAX_ROUNDS; round++) {
+  if (pendingActions.length > 0 && isPureAffirmativeConfirmation(trimmedMsg)) {
+    const targetPending = pendingActions[0];
+    onEvent?.({
+      type: 'tool_status',
+      tool: 'execute_confirmed_action',
+      label: TOOL_LABELS.execute_confirmed_action,
+    });
+    const outcome = (await executeAiTool(
+      'execute_confirmed_action',
+      JSON.stringify({ action_id: targetPending.id }),
+      ctx
+    )) as {
+      ok?: boolean;
+      error?: string;
+      receipt?: Extract<AiUiBlock, { type: 'action_receipt' }>;
+    };
+    executedToolsSummary.push({
+      name: 'execute_confirmed_action',
+      status: outcome?.ok ? 'ok' : 'error',
+    });
+    onEvent?.({ type: 'draft', draft: ctx.draft });
+    if (outcome?.ok && outcome.receipt) {
+      finalAssistantText = `${outcome.receipt.title} (${outcome.receipt.subtitle}).`;
+      onEvent?.({ type: 'delta', text: finalAssistantText });
+    } else if (outcome?.error) {
+      finalAssistantText = outcome.error;
+      onEvent?.({ type: 'delta', text: finalAssistantText });
+    }
+  }
+
+  for (let round = 0; !finalAssistantText && round < MAX_ROUNDS; round++) {
     let bufferedRoundTokens = '';
 
     // Omit verbose tool list if a write confirmation or execution already produced the final card
@@ -260,17 +316,20 @@ export async function runAiConversationTurn(params: {
       onEvent?.({ type: 'draft', draft: ctx.draft });
     }
 
-    // Refresh system prompt state so subsequent rounds see latest draft & pending confirmations
-    const updatedPending = await queryAsTenant<{ id: string; action_name: string; summary: string }>(
-      userId,
-      (txn) => txn`
-        SELECT id, action_name, summary
-        FROM ai_audit_logs
-        WHERE user_id = ${userId}::uuid AND conversation_id = ${conversationId}::uuid AND status = 'pending'
-        ORDER BY created_at DESC
-        LIMIT 5
-      `
-    );
+    // Refresh system prompt state so subsequent rounds see latest draft, memories & pending confirmations
+    const [updatedPending, refreshedMemories] = await Promise.all([
+      queryAsTenant<{ id: string; action_name: string; summary: string }>(
+        userId,
+        (txn) => txn`
+          SELECT id, action_name, summary
+          FROM ai_audit_logs
+          WHERE user_id = ${userId}::uuid AND conversation_id = ${conversationId}::uuid AND status = 'pending'
+          ORDER BY created_at DESC
+          LIMIT 5
+        `
+      ),
+      getActiveUserMemories(userId),
+    ]);
     messages[0] = {
       role: 'system',
       content: buildAiSystemPrompt({
@@ -281,6 +340,7 @@ export async function runAiConversationTurn(params: {
           summary: String(p.summary),
         })),
         activeRoute,
+        memories: refreshedMemories,
       }),
     };
   }

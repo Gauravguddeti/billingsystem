@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server';
 import { queryAsTenant } from '@/lib/db';
 import { isUuid, jsonNoStore, requireAuthUser, serverErrorJson } from '@/lib/api-auth';
 import { createEmptyAiDraft, normalizeAiDraft, recalculateAiDraft } from '@/lib/ai/draft-utils';
+import { applyMemoriesToDraft, getActiveUserMemories } from '@/lib/ai/memory';
 import { AiInvoiceDraft } from '@/lib/ai/types';
 
 export async function PATCH(
@@ -37,7 +38,7 @@ export async function PATCH(
     };
 
     const nextDraft = body.reset
-      ? createEmptyAiDraft()
+      ? applyMemoriesToDraft(createEmptyAiDraft(), await getActiveUserMemories(user.id))
       : recalculateAiDraft(normalizeAiDraft(body.draft ?? existing[0].draft_json));
 
     await queryAsTenant(

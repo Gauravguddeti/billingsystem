@@ -19,7 +19,8 @@ interface AiDraftInvoiceCardProps {
   conversationId: string;
   draft: AiInvoiceDraft;
   onDraftUpdated: (nextDraft: AiInvoiceDraft) => void;
-  onRequestSave: () => void;
+  onDirectSave: () => Promise<void> | void;
+  savingDraft?: boolean;
   disabled?: boolean;
 }
 
@@ -27,7 +28,8 @@ export function AiDraftInvoiceCard({
   conversationId,
   draft,
   onDraftUpdated,
-  onRequestSave,
+  onDirectSave,
+  savingDraft = false,
   disabled = false,
 }: AiDraftInvoiceCardProps) {
   const router = useRouter();
@@ -327,14 +329,15 @@ export function AiDraftInvoiceCard({
                   type="button"
                   disabled={
                     disabled ||
+                    savingDraft ||
                     savingInline ||
                     !draft.customer_name.trim() ||
                     draft.items.length === 0
                   }
-                  onClick={onRequestSave}
+                  onClick={() => void onDirectSave()}
                   className="flex-1 btn-primary py-1.5 px-2.5 text-xs disabled:opacity-50"
                 >
-                  Save Invoice
+                  {savingDraft ? 'Saving...' : 'Save Invoice'}
                 </button>
                 <button
                   type="button"

@@ -183,14 +183,23 @@ export function AiMessageBlocks({
           const status = actionStatuses[block.action_id] || 'pending';
           const resolved = status !== 'pending';
           const isRunning = runningActionId === block.action_id;
+          const isDanger = block.variant === 'danger' || block.action_type === 'delete_record';
 
           return (
             <div
               key={block.action_id}
-              className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2.5 shadow-2xs text-xs"
+              className={`rounded-xl border bg-white p-3 space-y-2.5 shadow-2xs text-xs ${
+                isDanger ? 'border-red-300 bg-red-50/30' : 'border-indigo-200'
+              }`}
             >
-              <div className="flex items-center gap-1.5 font-bold text-gray-900">
-                <ShieldAlert className="w-4 h-4 text-indigo-600 shrink-0" />
+              <div
+                className={`flex items-center gap-1.5 font-bold ${
+                  isDanger ? 'text-red-800' : 'text-gray-900'
+                }`}
+              >
+                <ShieldAlert
+                  className={`w-4 h-4 shrink-0 ${isDanger ? 'text-red-600' : 'text-indigo-600'}`}
+                />
                 <span>{block.title}</span>
               </div>
               <p className="text-gray-600">{block.summary}</p>
@@ -208,7 +217,11 @@ export function AiMessageBlocks({
                     type="button"
                     disabled={isRunning || busy}
                     onClick={() => void triggerAction(block.action_id, 'confirm')}
-                    className="flex-1 btn-primary py-1.5 px-3 text-xs disabled:opacity-50"
+                    className={
+                      isDanger
+                        ? 'flex-1 bg-red-600 hover:bg-red-700 text-white font-semibold rounded-lg py-1.5 px-3 text-xs disabled:opacity-50 transition'
+                        : 'flex-1 btn-primary py-1.5 px-3 text-xs disabled:opacity-50'
+                    }
                   >
                     {isRunning ? 'Processing...' : block.confirm_label}
                   </button>
@@ -224,7 +237,11 @@ export function AiMessageBlocks({
               ) : (
                 <div
                   className={`flex items-center gap-1.5 font-semibold ${
-                    status === 'completed' ? 'text-emerald-700' : 'text-gray-500'
+                    status === 'completed'
+                      ? isDanger
+                        ? 'text-red-700'
+                        : 'text-emerald-700'
+                      : 'text-gray-500'
                   }`}
                 >
                   {status === 'completed' ? (
@@ -232,7 +249,13 @@ export function AiMessageBlocks({
                   ) : (
                     <XCircle className="w-4 h-4" />
                   )}
-                  <span>{status === 'completed' ? 'Confirmed & saved' : 'Cancelled'}</span>
+                  <span>
+                    {status === 'completed'
+                      ? block.action_type === 'delete_record'
+                        ? 'Deleted cleanly'
+                        : 'Confirmed & saved'
+                      : 'Cancelled'}
+                  </span>
                 </div>
               )}
             </div>
@@ -240,19 +263,36 @@ export function AiMessageBlocks({
         }
 
         if (block.type === 'action_receipt') {
+          const isDeleteReceipt = block.action_type === 'delete_record';
           return (
             <div
               key={idx}
-              className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2 text-xs"
+              className={`rounded-xl border p-3 space-y-2 text-xs ${
+                isDeleteReceipt
+                  ? 'border-red-200 bg-red-50/70'
+                  : 'border-emerald-200 bg-emerald-50/70'
+              }`}
             >
               <div className="flex items-start gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <CheckCircle2
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    isDeleteReceipt ? 'text-red-600' : 'text-emerald-600'
+                  }`}
+                />
                 <div>
-                  <div className="font-bold text-emerald-950">{block.title}</div>
-                  <div className="text-emerald-800">{block.subtitle}</div>
+                  <div
+                    className={`font-bold ${
+                      isDeleteReceipt ? 'text-red-950' : 'text-emerald-950'
+                    }`}
+                  >
+                    {block.title}
+                  </div>
+                  <div className={isDeleteReceipt ? 'text-red-800' : 'text-emerald-800'}>
+                    {block.subtitle}
+                  </div>
                 </div>
               </div>
-              {block.invoice_id && (
+              {block.invoice_id && !isDeleteReceipt && (
                 <div className="flex gap-2 pt-1">
                   <button
                     type="button"

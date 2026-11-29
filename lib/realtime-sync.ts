@@ -9,7 +9,8 @@ export type SyncTopic =
   | 'categories'
   | 'businesses'
   | 'settings'
-  | 'stats';
+  | 'stats'
+  | 'ai_memories';
 
 const CHANNEL_NAME = 'gst-billing-realtime-sync';
 const EVENT_NAME = 'gst-billing-sync';

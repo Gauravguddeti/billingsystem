@@ -10,16 +10,18 @@ import {
   Trash2,
   Loader2,
   Bot,
+  Brain,
 } from 'lucide-react';
 import { usePathname } from 'next/navigation';
 import { useKeyboardContext } from '@/components/keyboard/KeyboardProvider';
 import { notifyDataChanged, SyncTopic } from '@/lib/realtime-sync';
-import { createEmptyAiDraft } from '@/lib/ai/draft-utils';
+import { createEmptyAiDraft, applyMemoriesToDraft } from '@/lib/ai/draft-utils';
 import {
   AiConversationSummary,
   AiInvoiceDraft,
   AiMessageRecord,
   AiUiBlock,
+  AiUserMemory,
 } from '@/lib/ai/types';
 import { AiDraftInvoiceCard } from './AiDraftInvoiceCard';
 import { AiMessageBlocks } from './AiMessageBlocks';
@@ -90,6 +92,10 @@ export function AiAssistantDrawer() {
   const [draft, setDraft] = useState<AiInvoiceDraft>(() => createEmptyAiDraft());
   const [actionStatuses, setActionStatuses] = useState<Record<string, string>>({});
   const [showHistoryMenu, setShowHistoryMenu] = useState(false);
+  const [memories, setMemories] = useState<AiUserMemory[]>([]);
+  const [showMemoryMenu, setShowMemoryMenu] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [deletingMemoryId, setDeletingMemoryId] = useState<string | null>(null);
 
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
@@ -116,9 +122,25 @@ export function AiAssistantDrawer() {
     return [];
   }, []);
 
+  const loadMemories = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ai/memories', { cache: 'no-store' });
+      if (!res.ok) return [];
+      const data = (await res.json()) as AiUserMemory[];
+      if (Array.isArray(data)) {
+        setMemories(data);
+        return data;
+      }
+    } catch {
+      // Ignore transient error
+    }
+    return [];
+  }, []);
+
   const openConversation = useCallback(async (convId: string) => {
     setLoadingConv(true);
     setShowHistoryMenu(false);
+    setShowMemoryMenu(false);
     try {
       const res = await fetch(`/api/ai/conversations/${convId}`, { cache: 'no-store' });
       if (!res.ok) return;
@@ -140,13 +162,14 @@ export function AiAssistantDrawer() {
     abortRef.current?.abort();
     setActiveConvId('');
     setMessages([]);
-    setDraft(createEmptyAiDraft());
+    setDraft(applyMemoriesToDraft(createEmptyAiDraft(), memories));
     setActionStatuses({});
     setStreamText('');
     setToolStatus('');
     setShowHistoryMenu(false);
+    setShowMemoryMenu(false);
     setTimeout(() => inputRef.current?.focus(), 0);
-  }, []);
+  }, [memories]);
 
   const sendMessage = useCallback(
     async (textToSend: string, explicitConvId?: string) => {
@@ -259,6 +282,9 @@ export function AiAssistantDrawer() {
                 ? (ev.sync_topics as SyncTopic[])
                 : [];
               if (syncList.length > 0) {
+                if (syncList.includes('ai_memories')) {
+                  void loadMemories();
+                }
                 notifyDataChanged(syncList);
               }
             } else if (ev.type === 'error') {
@@ -288,7 +314,7 @@ export function AiAssistantDrawer() {
         abortRef.current = null;
       }
     },
-    [activeConvId, loadConversationsList, pathname, streaming]
+    [activeConvId, loadConversationsList, loadMemories, pathname, streaming]
   );
 
   // Load conversations and auto-focus composer when drawer opens
@@ -300,7 +326,7 @@ export function AiAssistantDrawer() {
 
     let active = true;
     const loadTimer = setTimeout(async () => {
-      const list = await loadConversationsList();
+      const [list] = await Promise.all([loadConversationsList(), loadMemories()]);
       if (!active) return;
       if (!activeConvId && !pendingAiSeed && list.length > 0 && messages.length === 0) {
         void openConversation(list[0].id);
@@ -312,7 +338,15 @@ export function AiAssistantDrawer() {
       clearTimeout(focusTimer);
       clearTimeout(loadTimer);
     };
-  }, [activeConvId, isAiDrawerOpen, loadConversationsList, messages.length, openConversation, pendingAiSeed]);
+  }, [
+    activeConvId,
+    isAiDrawerOpen,
+    loadConversationsList,
+    loadMemories,
+    messages.length,
+    openConversation,
+    pendingAiSeed,
+  ]);
 
   // Handle seeded prompt coming from Command Palette (Ctrl+K)
   useEffect(() => {
@@ -322,11 +356,11 @@ export function AiAssistantDrawer() {
     const t = setTimeout(() => {
       setActiveConvId('');
       setMessages([]);
-      setDraft(createEmptyAiDraft());
+      setDraft(applyMemoriesToDraft(createEmptyAiDraft(), memories));
       void sendMessage(prompt, '');
     }, 0);
     return () => clearTimeout(t);
-  }, [consumePendingAiSeed, isAiDrawerOpen, pendingAiSeed, sendMessage]);
+  }, [consumePendingAiSeed, isAiDrawerOpen, memories, pendingAiSeed, sendMessage]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -412,6 +446,100 @@ export function AiAssistantDrawer() {
     }
   };
 
+  const handleDirectSaveDraft = async () => {
+    if (!activeConvId || savingDraft || streaming) return;
+    setSavingDraft(true);
+    try {
+      const res = await fetch(`/api/ai/conversations/${activeConvId}/save-draft`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ draft }),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        alreadyExecuted?: boolean;
+        error?: string;
+        receipt?: Extract<AiUiBlock, { type: 'action_receipt' }>;
+        updatedDraft?: AiInvoiceDraft;
+        resolvedActionIds?: string[];
+      };
+
+      if (!res.ok) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `save-err-${Date.now()}`,
+            conversation_id: activeConvId,
+            role: 'assistant',
+            content: data.error || 'Could not save invoice draft',
+            created_at: new Date().toISOString(),
+          },
+        ]);
+        return;
+      }
+
+      if (data.updatedDraft) {
+        setDraft(data.updatedDraft);
+      }
+
+      if (Array.isArray(data.resolvedActionIds) && data.resolvedActionIds.length > 0) {
+        setActionStatuses((prev) => {
+          const next = { ...prev };
+          for (const aid of data.resolvedActionIds || []) {
+            next[aid] = 'completed';
+          }
+          return next;
+        });
+      }
+
+      if (data.receipt) {
+        const receipt = data.receipt;
+        if (!data.alreadyExecuted) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `direct-save-${Date.now()}`,
+              conversation_id: activeConvId,
+              role: 'assistant',
+              content: `Saved invoice cleanly: ${receipt.title}`,
+              ui_payload: [receipt],
+              created_at: new Date().toISOString(),
+            },
+          ]);
+        }
+        if (receipt.sync_topics.length > 0) {
+          notifyDataChanged(receipt.sync_topics as SyncTopic[]);
+        }
+      }
+      void loadConversationsList();
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleForgetMemory = async (mem: AiUserMemory) => {
+    if (deletingMemoryId) return;
+    setDeletingMemoryId(mem.id);
+    try {
+      const res = await fetch(`/api/ai/memories/${mem.id}`, { method: 'DELETE' });
+      if (res.ok) {
+        const nextMemories = memories.filter((m) => m.id !== mem.id);
+        setMemories(nextMemories);
+        if (mem.scope === 'long_term' && mem.structured_json?.ignore_stock !== undefined && !draft.saved_invoice_id) {
+          const stillIgnoreStock = nextMemories.some(
+            (m) => m.scope === 'long_term' && m.structured_json?.ignore_stock === true
+          );
+          if (!stillIgnoreStock && draft.ignore_stock) {
+            setDraft((prev) => ({ ...prev, ignore_stock: false }));
+          }
+        }
+      }
+    } finally {
+      setDeletingMemoryId(null);
+    }
+  };
+
   const handleDeleteConversation = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     const res = await fetch(`/api/ai/conversations/${id}`, { method: 'DELETE' });
@@ -472,7 +600,82 @@ export function AiAssistantDrawer() {
           <div className="relative">
             <button
               type="button"
-              onClick={() => setShowHistoryMenu((v) => !v)}
+              onClick={() => {
+                setShowHistoryMenu(false);
+                setShowMemoryMenu((v) => !v);
+                void loadMemories();
+              }}
+              className="relative p-1.5 rounded-lg bg-white/10 hover:bg-white/20 transition"
+              title="Assistant Memory (Long-term & Short-term)"
+              aria-label="Assistant Memory"
+            >
+              <Brain className="w-4 h-4" />
+              {memories.length > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-0.5 rounded-full bg-indigo-500 text-white text-[9px] font-bold flex items-center justify-center">
+                  {memories.length}
+                </span>
+              )}
+            </button>
+            {showMemoryMenu && (
+              <div className="absolute right-0 top-full mt-1.5 w-80 bg-white text-gray-900 rounded-xl shadow-2xl border border-gray-200 py-2 max-h-96 overflow-y-auto z-50">
+                <div className="px-3 pb-2 border-b border-gray-100">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-gray-500">
+                    Remembered Preferences
+                  </div>
+                  <div className="text-[10px] text-gray-400">
+                    Long-term rules persist • Short-term notes auto-expire
+                  </div>
+                </div>
+                {memories.length === 0 ? (
+                  <div className="px-3 py-5 text-xs text-gray-400 text-center">
+                    No saved memories yet. Tell the assistant any rule (e.g., &ldquo;ignore stock when billing&rdquo;).
+                  </div>
+                ) : (
+                  <div className="divide-y divide-gray-100">
+                    {memories.map((mem) => (
+                      <div key={mem.id} className="px-3 py-2 flex items-start justify-between gap-2 hover:bg-gray-50">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                mem.scope === 'long_term'
+                                  ? 'bg-indigo-100 text-indigo-700'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {mem.scope === 'long_term' ? 'Long-Term' : 'Short-Term'}
+                            </span>
+                            {mem.expires_at && (
+                              <span className="text-[10px] text-gray-400">
+                                Until {mem.expires_at.slice(0, 10)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-gray-800 leading-snug">{mem.memory_value}</div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={deletingMemoryId === mem.id}
+                          onClick={() => void handleForgetMemory(mem)}
+                          className="p-1 text-gray-400 hover:text-red-600 rounded shrink-0"
+                          title="Forget this memory"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setShowMemoryMenu(false);
+                setShowHistoryMenu((v) => !v);
+              }}
               className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 transition"
               title="Conversation history"
               aria-label="Conversation history"
@@ -621,7 +824,8 @@ export function AiAssistantDrawer() {
           conversationId={activeConvId}
           draft={draft}
           onDraftUpdated={(next) => setDraft(next)}
-          onRequestSave={() => void sendMessage('Prepare final invoice confirmation to save')}
+          onDirectSave={handleDirectSaveDraft}
+          savingDraft={savingDraft}
           disabled={streaming}
         />
       )}

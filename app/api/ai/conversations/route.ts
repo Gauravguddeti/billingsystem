@@ -3,6 +3,7 @@ import { NextRequest } from 'next/server';
 import { queryAsTenant } from '@/lib/db';
 import { jsonNoStore, requireAuthUser, serverErrorJson } from '@/lib/api-auth';
 import { createEmptyAiDraft, normalizeAiDraft } from '@/lib/ai/draft-utils';
+import { applyMemoriesToDraft, getActiveUserMemories } from '@/lib/ai/memory';
 
 export async function GET() {
   try {
@@ -45,7 +46,8 @@ export async function POST(req: NextRequest) {
         : 'New Conversation';
 
     const convId = randomUUID();
-    const emptyDraft = createEmptyAiDraft();
+    const memories = await getActiveUserMemories(user.id);
+    const emptyDraft = applyMemoriesToDraft(createEmptyAiDraft(), memories);
 
     const rows = await queryAsTenant(
       user.id,
