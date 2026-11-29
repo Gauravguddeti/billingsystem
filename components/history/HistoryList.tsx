@@ -6,6 +6,8 @@ import { useRouter } from 'next/navigation';
 import { Business, Invoice, InvoiceItem } from '@/types';
 import { formatDateOnly, formatDisplayDate, getLocalTodayDateString } from '@/lib/invoice-utils';
 import { notifyDataChanged, useRealtimeSync } from '@/lib/realtime-sync';
+import { useEscapeLayer, useRegisterShortcuts } from '@/hooks/useShortcuts';
+import { Modal } from '../ui/Modal';
 import { Toast, ToastProps } from '../ui/Toast';
 import { TableRowSkeleton } from '../ui/Skeleton';
 import { InvoicePrint } from '../invoice/InvoicePrint';
@@ -40,6 +42,13 @@ export function HistoryList() {
   const [printInvoice, setPrintInvoice] = useState<{ inv: Invoice; items: InvoiceItem[] } | null>(null);
   const [businessData, setBusinessData] = useState<Business | null>(null);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [selectedIndex, setSelectedIndex] = useState(-1);
+  const [paymentModalInv, setPaymentModalInv] = useState<Invoice | null>(null);
+  const [paymentStatusInput, setPaymentStatusInput] = useState<'paid' | 'partial' | 'unpaid'>('paid');
+  const [amountPaidInput, setAmountPaidInput] = useState('');
+  const [paymentNotesInput, setPaymentNotesInput] = useState('');
+  const [savingPayment, setSavingPayment] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
   const exportRef = useRef<HTMLDivElement>(null);
   const hasLoadedRef = useRef(false);
 
@@ -190,6 +199,112 @@ export function HistoryList() {
       inv.invoice_number.toLowerCase().includes(search.toLowerCase()) ||
       inv.customer_name.toLowerCase().includes(search.toLowerCase())
   );
+
+  const openPaymentModal = (inv: Invoice) => {
+    setPaymentModalInv(inv);
+    const currentStatus =
+      inv.payment_status === 'paid' || inv.payment_status === 'partial'
+        ? inv.payment_status
+        : 'unpaid';
+    setPaymentStatusInput(currentStatus === 'unpaid' ? 'paid' : currentStatus);
+    setAmountPaidInput(
+      currentStatus === 'partial'
+        ? String(Number(inv.amount_paid || 0))
+        : String(Number(inv.grand_total || 0).toFixed(2))
+    );
+    setPaymentNotesInput(inv.payment_notes || '');
+  };
+
+  const handleSavePayment = async () => {
+    if (!paymentModalInv || savingPayment) return;
+    setSavingPayment(true);
+    try {
+      const res = await fetch(`/api/invoices/${paymentModalInv.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          _action: 'set_payment_status',
+          payment_status: paymentStatusInput,
+          amount_paid: paymentStatusInput === 'partial' ? Number(amountPaidInput) || 0 : undefined,
+          payment_notes: paymentNotesInput.trim(),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Invoice & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to update payment');
+      setInvoices((prev) => prev.map((i) => (i.id === paymentModalInv.id ? data : i)));
+      setPaymentModalInv(null);
+      showToast('Payment updated', 'success');
+      await loadInvoices(true);
+      notifyDataChanged(['invoices', 'customers', 'stats']);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update payment', 'error');
+    } finally {
+      setSavingPayment(false);
+    }
+  };
+
+  useEscapeLayer(showExportMenu, () => setShowExportMenu(false), 60);
+  useEscapeLayer(showFilters, () => setShowFilters(false), 65);
+  useEscapeLayer(Boolean(printInvoice), () => setPrintInvoice(null), 70);
+
+  useRegisterShortcuts([
+    {
+      id: 'history-search',
+      key: '/',
+      category: 'Page',
+      description: 'Focus invoice history search',
+      priority: 20,
+      handler: () => searchRef.current?.focus(),
+    },
+    {
+      id: 'history-nav-down',
+      key: 'ArrowDown',
+      category: 'Page',
+      description: 'Highlight next invoice row',
+      priority: 15,
+      handler: () => {
+        if (filteredInvoices.length > 0) {
+          setSelectedIndex((i) => Math.min(i + 1, filteredInvoices.length - 1));
+        }
+      },
+    },
+    {
+      id: 'history-nav-up',
+      key: 'ArrowUp',
+      category: 'Page',
+      description: 'Highlight previous invoice row',
+      priority: 15,
+      handler: () => {
+        if (filteredInvoices.length > 0) {
+          setSelectedIndex((i) => Math.max(i - 1, 0));
+        }
+      },
+    },
+    {
+      id: 'history-edit-selected',
+      key: 'enter',
+      category: 'Page',
+      description: 'Edit highlighted invoice',
+      priority: 15,
+      handler: () => {
+        if (!paymentModalInv && selectedIndex >= 0 && filteredInvoices[selectedIndex]) {
+          router.push(`/invoice/${filteredInvoices[selectedIndex].id}`);
+        }
+      },
+    },
+    {
+      id: 'history-print-selected',
+      key: 'p',
+      category: 'Page',
+      description: 'Print highlighted invoice',
+      priority: 15,
+      handler: () => {
+        if (!paymentModalInv && selectedIndex >= 0 && filteredInvoices[selectedIndex]) {
+          void handleReprint(filteredInvoices[selectedIndex].id);
+        }
+      },
+    },
+  ]);
 
   // ─── GSTR-1 Export ─────────────────────────────────────────────────────────
   const downloadCSV = (rows: unknown[][], filename: string) => {
@@ -372,10 +487,29 @@ export function HistoryList() {
               style={{ color: 'var(--color-text-muted)' }}
             />
             <input
+              ref={searchRef}
               type="text"
-              placeholder="Search by invoice # or customer..."
+              placeholder="Search by invoice # or customer... (/)"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setSelectedIndex(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setSearch('');
+                  e.currentTarget.blur();
+                } else if (e.key === 'ArrowDown' && filteredInvoices.length > 0) {
+                  e.preventDefault();
+                  setSelectedIndex((i) => Math.min(i + 1, filteredInvoices.length - 1));
+                } else if (e.key === 'ArrowUp' && filteredInvoices.length > 0) {
+                  e.preventDefault();
+                  setSelectedIndex((i) => Math.max(i - 1, 0));
+                } else if (e.key === 'Enter' && selectedIndex >= 0 && filteredInvoices[selectedIndex]) {
+                  e.preventDefault();
+                  router.push(`/invoice/${filteredInvoices[selectedIndex].id}`);
+                }
+              }}
               className="w-full pl-10 pr-4 py-2 border text-sm outline-none transition min-h-[40px]"
               style={{ borderColor: 'var(--color-border)', borderRadius: '8px' }}
               onFocus={(e) => (e.target.style.borderColor = 'var(--color-primary)')}
@@ -507,10 +641,11 @@ export function HistoryList() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredInvoices.map((inv) => (
+                  {filteredInvoices.map((inv, idx) => (
                     <tr
                       key={inv.id}
-                      className="hover:bg-gray-50 transition"
+                      onClick={() => setSelectedIndex(idx)}
+                      className={`hover:bg-gray-50 transition ${idx === selectedIndex ? 'bg-indigo-50/70 ring-1 ring-inset ring-indigo-300' : ''}`}
                       style={{ borderBottom: '1px solid var(--color-border)' }}
                     >
                       <td className="px-5 py-3.5 text-sm font-medium" style={{ color: 'var(--color-primary)' }}>
@@ -545,6 +680,15 @@ export function HistoryList() {
                       </td>
                       <td className="px-5 py-3.5 text-right">
                         <div className="flex justify-end gap-1">
+                          {inv.type !== 'credit_note' && (
+                            <button
+                              onClick={() => openPaymentModal(inv)}
+                              className="px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-gray-200 hover:bg-gray-100 text-gray-700 transition"
+                              title="Record or update payment"
+                            >
+                              Payment
+                            </button>
+                          )}
                           {inv.payment_status !== 'paid' && inv.type !== 'credit_note' && (
                             <button
                               onClick={() => void handleMarkPaid(inv.id)}
@@ -756,6 +900,88 @@ export function HistoryList() {
           </div>
         </div>
       )}
+
+      {/* Payment Modal (Partial / Paid / Unpaid + Notes) */}
+      <Modal
+        isOpen={Boolean(paymentModalInv)}
+        onClose={() => setPaymentModalInv(null)}
+        onConfirm={() => void handleSavePayment()}
+        title={paymentModalInv ? `Payment — ${paymentModalInv.invoice_number}` : 'Payment'}
+      >
+        {paymentModalInv && (
+          <div className="space-y-4">
+            <div className="p-3 bg-gray-50 rounded-lg border border-gray-200 flex justify-between text-sm">
+              <span className="text-gray-600">{paymentModalInv.customer_name}</span>
+              <span className="font-bold text-gray-900">
+                Bill Total: ₹{Number(paymentModalInv.grand_total).toFixed(2)}
+              </span>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-gray-600 mb-1">
+                Payment Status
+              </label>
+              <select
+                value={paymentStatusInput}
+                onChange={(e) =>
+                  setPaymentStatusInput(e.target.value as 'paid' | 'partial' | 'unpaid')
+                }
+                className="w-full border border-gray-300 rounded-lg p-2.5 text-sm outline-none focus:border-indigo-500"
+              >
+                <option value="paid">Paid in Full</option>
+                <option value="partial">Partial Payment</option>
+                <option value="unpaid">Unpaid</option>
+              </select>
+            </div>
+            {paymentStatusInput === 'partial' && (
+              <div>
+                <label className="block text-xs font-semibold text-gray-600 mb-1">
+                  Amount Received (₹)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max={Number(paymentModalInv.grand_total)}
+                  step="0.01"
+                  value={amountPaidInput}
+                  onChange={(e) => setAmountPaidInput(e.target.value)}
+                  className="w-full border border-gray-300 rounded-lg p-2.5 text-sm outline-none focus:border-indigo-500"
+                  placeholder="Enter partial amount"
+                />
+              </div>
+            )}
+            <div>
+              <label className="block text-xs font-semibold text-gray-600 mb-1">
+                Payment Notes (Optional)
+              </label>
+              <input
+                type="text"
+                value={paymentNotesInput}
+                onChange={(e) => setPaymentNotesInput(e.target.value)}
+                className="w-full border border-gray-300 rounded-lg p-2.5 text-sm outline-none focus:border-indigo-500"
+                placeholder="e.g. UPI ref / Cash received"
+              />
+            </div>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setPaymentModalInv(null)}
+                disabled={savingPayment}
+                className="btn-secondary px-4 py-2 text-sm"
+              >
+                Cancel (Esc)
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSavePayment()}
+                disabled={savingPayment}
+                className="btn-primary px-5 py-2 text-sm"
+              >
+                {savingPayment ? 'Saving...' : 'Save Payment (Ctrl+Enter)'}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {toast && <Toast {...toast} />}
       {printInvoice && (

@@ -15,6 +15,7 @@ import {
 } from '@/lib/invoice-utils';
 import { notifyDataChanged, useRealtimeSync } from '@/lib/realtime-sync';
 import { getDraftStorageKey, LEGACY_DRAFT_KEY } from '@/lib/client-storage';
+import { useEscapeLayer, useRegisterShortcuts } from '@/hooks/useShortcuts';
 import { InvoicePrint } from './InvoicePrint';
 import { ImportOrderButton, OrderBlock } from './ImportOrderButton';
 import { MultiOrderModal } from './MultiOrderModal';
@@ -95,7 +96,12 @@ export function InvoiceForm({
   const [dropdownPos, setDropdownPos] = useState<{ top: number; left: number; width: number } | null>(null);
   const [itemAutoHighlight, setItemAutoHighlight] = useState(-1);
   const [custAutoHighlight, setCustAutoHighlight] = useState(-1);
+  const customerNameRef = useRef<HTMLInputElement>(null);
   const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const qtyRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const rateRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const discRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const pendingFocusRowRef = useRef<number | null>(null);
 
   const [toast, setToast] = useState<ToastProps | null>(null);
   const [multiOrders, setMultiOrders] = useState<OrderBlock[]>([]);
@@ -475,6 +481,7 @@ export function InvoiceForm({
         rate: Number(prod.rate) || 0,
         mrp: Number(prod.mrp) || 0,
         hsn: prod.hsn || '33074100',
+        unit: prod.unit || next[index].unit || 'Pcs',
       };
       return next;
     });
@@ -549,6 +556,91 @@ export function InvoiceForm({
       setItems((prev) => prev.filter((_, i) => i !== index));
     }
   };
+
+  useEffect(() => {
+    if (pendingFocusRowRef.current !== null) {
+      const targetIndex = pendingFocusRowRef.current;
+      pendingFocusRowRef.current = null;
+      inputRefs.current[targetIndex]?.focus();
+    }
+  }, [items.length]);
+
+  useEscapeLayer(showCustAuto, () => setShowCustAuto(false), 70);
+  useEscapeLayer(
+    activeItemAuto !== null,
+    () => {
+      setActiveItemAuto(null);
+      setDropdownPos(null);
+    },
+    70
+  );
+  useEscapeLayer(showUnsavedModal, () => setShowUnsavedModal(false), 75);
+  useEscapeLayer(showMultiModal, () => setShowMultiModal(false), 75);
+  useEscapeLayer(showPrintPreview, () => setShowPrintPreview(false), 75);
+
+  useRegisterShortcuts([
+    {
+      id: 'invoice-save',
+      key: 's',
+      ctrlOrMeta: true,
+      allowInInputs: true,
+      category: 'Invoice',
+      description: 'Save / Update current invoice',
+      priority: 30,
+      handler: () => {
+        void handleSave();
+      },
+    },
+    {
+      id: 'invoice-ctrl-enter',
+      key: 'enter',
+      ctrlOrMeta: true,
+      allowInInputs: true,
+      category: 'Invoice',
+      description: 'Save and finalize invoice',
+      priority: 30,
+      handler: () => {
+        void handleSave();
+      },
+    },
+    {
+      id: 'invoice-new',
+      key: 'n',
+      alt: true,
+      allowInInputs: true,
+      category: 'Invoice',
+      description: 'Create new blank invoice',
+      priority: 30,
+      handler: () => {
+        handleNewInvoice();
+      },
+    },
+    {
+      id: 'invoice-add-row',
+      key: 'r',
+      alt: true,
+      allowInInputs: true,
+      category: 'Invoice',
+      description: 'Add new item row',
+      priority: 25,
+      handler: () => {
+        pendingFocusRowRef.current = items.length;
+        addRow();
+      },
+    },
+    {
+      id: 'invoice-print',
+      key: 'p',
+      alt: true,
+      allowInInputs: true,
+      category: 'Invoice',
+      description: 'Open invoice print preview',
+      priority: 25,
+      handler: () => {
+        if (validItemCount > 0) handlePrint();
+      },
+    },
+  ]);
 
   const handleSave = async () => {
     if (saving) return;
@@ -931,6 +1023,7 @@ export function InvoiceForm({
             <div className="relative">
               <label className="block text-sm font-semibold text-gray-700 mb-1">Customer Name *</label>
               <input
+                ref={customerNameRef}
                 type="text"
                 value={customerName}
                 onChange={(e) => {
@@ -943,19 +1036,25 @@ export function InvoiceForm({
                 onKeyDown={(e) => {
                   if (e.key === 'ArrowDown') {
                     e.preventDefault();
+                    setShowCustAuto(true);
                     setCustAutoHighlight((h) => Math.min(h + 1, filteredCustomers.length - 1));
                   } else if (e.key === 'ArrowUp') {
                     e.preventDefault();
                     setCustAutoHighlight((h) => Math.max(h - 1, 0));
-                  } else if (e.key === 'Enter' && custAutoHighlight >= 0 && filteredCustomers[custAutoHighlight]) {
+                  } else if (e.key === 'Enter') {
                     e.preventDefault();
-                    selectCustomer(filteredCustomers[custAutoHighlight]);
+                    if (custAutoHighlight >= 0 && filteredCustomers[custAutoHighlight]) {
+                      selectCustomer(filteredCustomers[custAutoHighlight]);
+                    } else {
+                      setShowCustAuto(false);
+                    }
+                    inputRefs.current[0]?.focus();
                   } else if (e.key === 'Escape') {
                     setShowCustAuto(false);
                   }
                 }}
                 className="w-full border-2 border-gray-200 rounded-lg p-3 md:p-2.5 min-h-[44px] focus:border-indigo-500 focus:ring-0 outline-none transition text-gray-900 placeholder-gray-400"
-                placeholder="Start typing..."
+                placeholder="Start typing customer name..."
               />
               {filteredCustomers.length > 0 && (
                 <ul className="absolute z-10 w-full bg-white border border-gray-200 rounded-lg shadow-lg mt-1 max-h-48 overflow-y-auto">
@@ -1084,17 +1183,25 @@ export function InvoiceForm({
                           const filtered = getFilteredProducts(item.item_name || '');
                           if (e.key === 'ArrowDown') {
                             e.preventDefault();
+                            openItemDropdown(index, e.currentTarget);
                             setItemAutoHighlight((h) => Math.min(h + 1, filtered.length - 1));
                           } else if (e.key === 'ArrowUp') {
                             e.preventDefault();
                             setItemAutoHighlight((h) => Math.max(h - 1, 0));
-                          } else if (
-                            e.key === 'Enter' &&
-                            itemAutoHighlight >= 0 &&
-                            filtered[itemAutoHighlight]
-                          ) {
+                          } else if (e.key === 'Enter') {
                             e.preventDefault();
-                            selectProductForRow(index, filtered[itemAutoHighlight]);
+                            if (
+                              activeItemAuto === index &&
+                              itemAutoHighlight >= 0 &&
+                              filtered[itemAutoHighlight]
+                            ) {
+                              selectProductForRow(index, filtered[itemAutoHighlight]);
+                              qtyRefs.current[index]?.focus();
+                            } else if (item.item_name.trim()) {
+                              setActiveItemAuto(null);
+                              setDropdownPos(null);
+                              qtyRefs.current[index]?.focus();
+                            }
                           } else if (e.key === 'Escape') {
                             setActiveItemAuto(null);
                             setDropdownPos(null);
@@ -1137,12 +1244,21 @@ export function InvoiceForm({
                     <div className="flex flex-col justify-center">
                       <label className="md:hidden text-xs text-gray-500 font-semibold mb-1 block">Qty</label>
                       <input
+                        ref={(el) => {
+                          qtyRefs.current[index] = el;
+                        }}
                         type="number"
                         min="0"
                         step="0.01"
                         value={Number(item.quantity) === 0 ? '' : item.quantity}
                         onChange={(e) => handleItemChange(index, 'quantity', e.target.value)}
                         onFocus={(e) => e.target.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            rateRefs.current[index]?.focus();
+                          }
+                        }}
                         className="w-full border border-gray-300 rounded-lg p-3 md:p-1.5 min-h-[44px] text-right focus:border-indigo-500 outline-none font-bold"
                       />
                     </div>
@@ -1154,9 +1270,11 @@ export function InvoiceForm({
                         className="w-full border border-gray-300 rounded-lg p-3 md:p-1.5 min-h-[44px] focus:border-indigo-500 outline-none text-gray-900 bg-white"
                       >
                         <option value="Pcs">Pcs</option>
+                        <option value="Dozen">Dozen</option>
                         <option value="Kg">Kg</option>
                         <option value="Ltr">Ltr</option>
                         <option value="Box">Box</option>
+                        <option value="Pack">Pack</option>
                       </select>
                     </div>
                     <div className="flex flex-col justify-center">
@@ -1174,12 +1292,21 @@ export function InvoiceForm({
                     <div className="flex flex-col justify-center">
                       <label className="md:hidden text-xs text-gray-500 font-semibold mb-1 block">Rate (₹)</label>
                       <input
+                        ref={(el) => {
+                          rateRefs.current[index] = el;
+                        }}
                         type="number"
                         min="0"
                         step="0.01"
                         value={Number(item.rate) === 0 ? '' : item.rate}
                         onChange={(e) => handleItemChange(index, 'rate', e.target.value)}
                         onFocus={(e) => e.target.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            discRefs.current[index]?.focus();
+                          }
+                        }}
                         className="w-full border border-gray-300 rounded-lg p-3 md:p-1.5 min-h-[44px] text-right focus:border-indigo-500 outline-none"
                       />
                     </div>
@@ -1187,11 +1314,25 @@ export function InvoiceForm({
                       <label className="md:hidden text-xs text-gray-500 font-semibold mb-1 block">Disc % / ₹</label>
                       <div className="flex flex-col gap-2">
                         <input
+                          ref={(el) => {
+                            discRefs.current[index] = el;
+                          }}
                           type="number"
                           min="0"
                           step="0.01"
                           value={Number(item.discount) === 0 ? '' : item.discount}
                           onChange={(e) => handleItemDiscountPctChange(index, e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              if (index < items.length - 1) {
+                                inputRefs.current[index + 1]?.focus();
+                              } else if (item.item_name.trim()) {
+                                pendingFocusRowRef.current = index + 1;
+                                addRow();
+                              }
+                            }
+                          }}
                           className="w-full border border-gray-300 rounded-lg p-3 md:p-1.5 min-h-[44px] text-right focus:border-indigo-500 outline-none text-red-600"
                           placeholder="%"
                         />
@@ -1201,6 +1342,17 @@ export function InvoiceForm({
                           step="0.01"
                           value={Number(item.discount_amount) === 0 ? '' : item.discount_amount}
                           onChange={(e) => handleItemDiscountAmtChange(index, e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              if (index < items.length - 1) {
+                                inputRefs.current[index + 1]?.focus();
+                              } else if (item.item_name.trim()) {
+                                pendingFocusRowRef.current = index + 1;
+                                addRow();
+                              }
+                            }
+                          }}
                           className="w-full border border-gray-300 rounded-lg p-3 md:p-1.5 min-h-[44px] text-right focus:border-indigo-500 outline-none text-red-600"
                           placeholder="₹"
                         />

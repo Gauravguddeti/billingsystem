@@ -36,6 +36,9 @@ interface CreateProductBody {
   rate?: number | string;
   mrp?: number | string;
   hsn?: string;
+  unit?: string;
+  description?: string;
+  purchase_rate?: number | string | null;
   category_id?: string | number | null;
   stock_qty?: number | string | null;
 }
@@ -109,17 +112,38 @@ export async function POST(request: NextRequest) {
 
     const cleanHsn =
       typeof body.hsn === 'string' && body.hsn.trim() ? body.hsn.trim().slice(0, 20) : '33074100';
+    const cleanUnit =
+      typeof body.unit === 'string' && body.unit.trim() ? body.unit.trim().slice(0, 20) : 'Pcs';
+    const cleanDescription =
+      typeof body.description === 'string' && body.description.trim()
+        ? body.description.trim().slice(0, 500)
+        : null;
+    let cleanPurchaseRate: number | null = null;
+    if (
+      body.purchase_rate !== undefined &&
+      body.purchase_rate !== null &&
+      String(body.purchase_rate).trim() !== ''
+    ) {
+      const parsedPurchase = Number(body.purchase_rate);
+      if (!Number.isFinite(parsedPurchase) || parsedPurchase < 0 || parsedPurchase > 10_000_000) {
+        return jsonNoStore({ error: 'Purchase rate must be between 0 and 10,000,000' }, 400);
+      }
+      cleanPurchaseRate = parsedPurchase;
+    }
 
     const newProduct = await queryAsTenant(
       user.id,
       (txn) => txn`
-        INSERT INTO product_rates (user_id, name, rate, mrp, hsn, category_id, stock_qty)
+        INSERT INTO product_rates (user_id, name, rate, mrp, hsn, unit, description, purchase_rate, category_id, stock_qty)
         VALUES (
           ${user.id},
           ${cleanName},
           ${cleanRate},
           ${cleanMrp},
           ${cleanHsn},
+          ${cleanUnit},
+          ${cleanDescription},
+          ${cleanPurchaseRate},
           ${categoryId},
           ${cleanStock}
         )

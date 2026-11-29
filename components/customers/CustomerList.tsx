@@ -5,6 +5,7 @@ import { Search, Plus, Trash2, Edit2, Users } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { Customer } from '@/types';
 import { notifyDataChanged, useRealtimeSync } from '@/lib/realtime-sync';
+import { useRegisterShortcuts } from '@/hooks/useShortcuts';
 import { Modal } from '../ui/Modal';
 import { TableRowSkeleton } from '../ui/Skeleton';
 import { Toast, ToastProps } from '../ui/Toast';
@@ -32,6 +33,9 @@ export function CustomerList() {
     gstin: '',
   });
   const [saving, setSaving] = useState(false);
+  const [selectedIndex, setSelectedIndex] = useState(-1);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const modalNameRef = useRef<HTMLInputElement>(null);
   const hasLoadedRef = useRef(false);
 
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info') => {
@@ -138,6 +142,7 @@ export function CustomerList() {
     setEditingId(null);
     setFormData({ name: '', address: '', phone: '', gstin: '' });
     setShowModal(true);
+    setTimeout(() => modalNameRef.current?.focus(), 0);
   };
 
   const openEdit = (c: Customer) => {
@@ -149,6 +154,7 @@ export function CustomerList() {
       gstin: c.gstin || '',
     });
     setShowModal(true);
+    setTimeout(() => modalNameRef.current?.focus(), 0);
   };
 
   const filtered = customers.filter(
@@ -157,6 +163,59 @@ export function CustomerList() {
       (c.phone && c.phone.includes(search)) ||
       (c.gstin && c.gstin.toLowerCase().includes(search.toLowerCase()))
   );
+
+  useRegisterShortcuts([
+    {
+      id: 'customers-search',
+      key: '/',
+      category: 'Page',
+      description: 'Focus customer search',
+      priority: 20,
+      handler: () => searchRef.current?.focus(),
+    },
+    {
+      id: 'customers-new',
+      key: 'n',
+      alt: true,
+      allowInInputs: true,
+      category: 'Page',
+      description: 'Add a new customer',
+      priority: 30,
+      handler: () => openNew(),
+    },
+    {
+      id: 'customers-nav-down',
+      key: 'ArrowDown',
+      category: 'Page',
+      description: 'Highlight next customer row',
+      priority: 15,
+      handler: () => {
+        if (filtered.length > 0) setSelectedIndex((i) => Math.min(i + 1, filtered.length - 1));
+      },
+    },
+    {
+      id: 'customers-nav-up',
+      key: 'ArrowUp',
+      category: 'Page',
+      description: 'Highlight previous customer row',
+      priority: 15,
+      handler: () => {
+        if (filtered.length > 0) setSelectedIndex((i) => Math.max(i - 1, 0));
+      },
+    },
+    {
+      id: 'customers-open-selected',
+      key: 'enter',
+      category: 'Page',
+      description: 'Open highlighted customer details',
+      priority: 15,
+      handler: () => {
+        if (!showModal && selectedIndex >= 0 && filtered[selectedIndex]) {
+          router.push(`/customers/${filtered[selectedIndex].id}`);
+        }
+      },
+    },
+  ]);
 
   if (loading) {
     return (
@@ -200,10 +259,29 @@ export function CustomerList() {
               style={{ color: 'var(--color-text-muted)' }}
             />
             <input
+              ref={searchRef}
               type="text"
-              placeholder="Search customers..."
+              placeholder="Search customers... (/)"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setSelectedIndex(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setSearch('');
+                  e.currentTarget.blur();
+                } else if (e.key === 'ArrowDown' && filtered.length > 0) {
+                  e.preventDefault();
+                  setSelectedIndex((i) => Math.min(i + 1, filtered.length - 1));
+                } else if (e.key === 'ArrowUp' && filtered.length > 0) {
+                  e.preventDefault();
+                  setSelectedIndex((i) => Math.max(i - 1, 0));
+                } else if (e.key === 'Enter' && selectedIndex >= 0 && filtered[selectedIndex]) {
+                  e.preventDefault();
+                  router.push(`/customers/${filtered[selectedIndex].id}`);
+                }
+              }}
               className="w-full pl-9 pr-4 py-2 border text-sm outline-none transition"
               style={{ borderColor: 'var(--color-border)', borderRadius: '8px', minWidth: '240px' }}
               onFocus={(e) => (e.target.style.borderColor = 'var(--color-primary)')}
@@ -259,11 +337,11 @@ export function CustomerList() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((c) => (
+                {filtered.map((c, idx) => (
                   <tr
                     key={c.id}
                     onClick={() => router.push(`/customers/${c.id}`)}
-                    className="hover:bg-gray-50 transition cursor-pointer"
+                    className={`hover:bg-gray-50 transition cursor-pointer ${idx === selectedIndex ? 'bg-indigo-50/70 ring-1 ring-inset ring-indigo-300' : ''}`}
                     style={{ borderBottom: '1px solid var(--color-border)' }}
                   >
                     <td className="px-5 py-3.5 text-sm font-semibold" style={{ color: 'var(--color-primary)' }}>
@@ -436,6 +514,7 @@ export function CustomerList() {
       <Modal
         isOpen={showModal}
         onClose={() => setShowModal(false)}
+        onConfirm={() => void handleSave()}
         title={editingId ? 'Edit Customer' : 'New Customer'}
       >
         <div className="space-y-4">
@@ -447,6 +526,7 @@ export function CustomerList() {
               Customer Name *
             </label>
             <input
+              ref={modalNameRef}
               type="text"
               value={formData.name}
               onChange={(e) => setFormData({ ...formData, name: e.target.value })}

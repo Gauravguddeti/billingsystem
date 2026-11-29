@@ -56,6 +56,9 @@ export interface Product {
   rate?: number;
   mrp?: number;
   hsn?: string;
+  unit?: string;
+  description?: string;
+  purchase_rate?: number | null;
   stock_qty?: number | null;
   created_at?: string;
   updated_at?: string;

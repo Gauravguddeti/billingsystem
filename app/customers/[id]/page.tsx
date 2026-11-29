@@ -10,6 +10,7 @@ import { Skeleton, TableRowSkeleton } from '@/components/ui/Skeleton';
 import { InvoicePrint } from '@/components/invoice/InvoicePrint';
 import { formatDisplayDate } from '@/lib/invoice-utils';
 import { notifyDataChanged, useRealtimeSync } from '@/lib/realtime-sync';
+import { useEscapeLayer, useRegisterShortcuts } from '@/hooks/useShortcuts';
 import { Business, Customer, Invoice, InvoiceItem } from '@/types';
 
 interface CustomerDetailStats extends Customer {
@@ -162,6 +163,33 @@ export default function CustomerDetailPage() {
       setSaving(false);
     }
   };
+
+  useEscapeLayer(showEdit, () => setShowEdit(false), 65);
+  useEscapeLayer(Boolean(printInvoice), () => setPrintInvoice(null), 70);
+
+  useRegisterShortcuts([
+    {
+      id: 'cust-detail-save',
+      key: 'enter',
+      ctrlOrMeta: true,
+      allowInInputs: true,
+      category: 'Page',
+      description: 'Save customer edit modal',
+      priority: 30,
+      handler: () => {
+        if (showEdit) void handleSaveEdit();
+      },
+    },
+    {
+      id: 'cust-detail-back',
+      key: 'b',
+      alt: true,
+      category: 'Page',
+      description: 'Back to customers list',
+      priority: 20,
+      handler: () => router.push('/customers'),
+    },
+  ]);
 
   const renderBody = () => {
     if (loading) {

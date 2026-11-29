@@ -128,11 +128,18 @@ export function proxy(request: NextRequest) {
     return NextResponse.next({ request: { headers: requestHeaders } });
   }
 
-  // ── Rate limiting on API routes (tighter quota for AI extraction) ──────────
+  // ── Rate limiting on API routes (tighter quota for AI routes) ──────────────
   if (pathname.startsWith('/api/')) {
     if (pathname === '/api/extract-order' && !checkRateLimit(`ai:${ip}`, AI_EXTRACT_LIMIT)) {
       return NextResponse.json(
         { error: 'AI extraction rate limit exceeded. Please wait a minute.' },
+        { status: 429, headers: { 'Retry-After': '60' } }
+      );
+    }
+
+    if (pathname.startsWith('/api/ai/') && !checkRateLimit(`aichat:${ip}`, 45)) {
+      return NextResponse.json(
+        { error: 'AI assistant rate limit exceeded. Please wait a moment.' },
         { status: 429, headers: { 'Retry-After': '60' } }
       );
     }

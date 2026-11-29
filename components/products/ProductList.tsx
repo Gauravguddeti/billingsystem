@@ -5,6 +5,7 @@ import { Plus, Edit2, Trash2, GripVertical, Search } from 'lucide-react';
 import { Product } from '@/types';
 import { Toast, ToastProps } from '../ui/Toast';
 import { notifyDataChanged, useRealtimeSync } from '@/lib/realtime-sync';
+import { useEscapeLayer, useRegisterShortcuts } from '@/hooks/useShortcuts';
 
 interface Category {
   id: string;
@@ -16,6 +17,7 @@ interface ProductFormState {
   rate: string;
   mrp: string;
   hsn: string;
+  unit: string;
   category_id: string;
   stock_qty: string;
 }
@@ -25,6 +27,7 @@ const emptyForm: ProductFormState = {
   rate: '',
   mrp: '',
   hsn: '',
+  unit: 'Pcs',
   category_id: '',
   stock_qty: '',
 };
@@ -45,6 +48,9 @@ export function ProductList() {
   const [actionSheetProduct, setActionSheetProduct] = useState<Product | null>(null);
   const [showMoveCategory, setShowMoveCategory] = useState(false);
   const [toast, setToast] = useState<ToastProps | null>(null);
+  const [selectedIndex, setSelectedIndex] = useState(-1);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const addNameInputRef = useRef<HTMLInputElement>(null);
   const hasLoadedRef = useRef(false);
 
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info') => {
@@ -74,6 +80,8 @@ export function ProductList() {
 
   useEffect(() => {
     const timer = setTimeout(() => {
+      const qParam = new URLSearchParams(window.location.search).get('q');
+      if (qParam) setSearchQuery(qParam);
       void loadProducts(true);
     }, 0);
     return () => clearTimeout(timer);
@@ -115,6 +123,7 @@ export function ProductList() {
       rate: cleanRate,
       mrp: cleanMrp,
       hsn: formData.hsn.trim(),
+      unit: formData.unit.trim() || 'Pcs',
       category_id: formData.category_id || null,
       stock_qty: cleanStock,
     };
@@ -244,11 +253,115 @@ export function ProductList() {
       rate: p.rate != null ? String(p.rate) : '',
       mrp: p.mrp != null ? String(p.mrp) : '',
       hsn: p.hsn || '',
+      unit: p.unit || 'Pcs',
       category_id: p.category_id ? String(p.category_id) : '',
       stock_qty: p.stock_qty != null ? String(p.stock_qty) : '',
     });
     setShowForm(false);
   };
+
+  useEscapeLayer(
+    Boolean(showForm || editingId || actionSheetProduct),
+    () => {
+      if (showMoveCategory) {
+        setShowMoveCategory(false);
+      } else if (actionSheetProduct) {
+        setActionSheetProduct(null);
+      } else if (editingId) {
+        setEditingId(null);
+      } else if (showForm) {
+        setShowForm(false);
+      }
+    },
+    65
+  );
+
+  useRegisterShortcuts([
+    {
+      id: 'products-search',
+      key: '/',
+      category: 'Page',
+      description: 'Focus product search',
+      priority: 20,
+      handler: () => searchInputRef.current?.focus(),
+    },
+    {
+      id: 'products-new',
+      key: 'n',
+      alt: true,
+      allowInInputs: true,
+      category: 'Page',
+      description: 'Add a new product',
+      priority: 30,
+      handler: () => {
+        setShowForm(true);
+        setEditingId(null);
+        setFormData({
+          ...emptyForm,
+          category_id: categoryFilter !== 'all' ? categoryFilter : '',
+        });
+        setTimeout(() => addNameInputRef.current?.focus(), 0);
+      },
+    },
+    {
+      id: 'products-save',
+      key: 's',
+      ctrlOrMeta: true,
+      allowInInputs: true,
+      category: 'Page',
+      description: 'Save open product form',
+      priority: 35,
+      handler: () => {
+        if (showForm || editingId) void handleSave();
+      },
+    },
+    {
+      id: 'products-ctrl-enter',
+      key: 'enter',
+      ctrlOrMeta: true,
+      allowInInputs: true,
+      category: 'Page',
+      description: 'Save open product form',
+      priority: 35,
+      handler: () => {
+        if (showForm || editingId) void handleSave();
+      },
+    },
+    {
+      id: 'products-nav-down',
+      key: 'ArrowDown',
+      category: 'Page',
+      description: 'Highlight next product row',
+      priority: 15,
+      handler: () => {
+        if (filteredProducts.length === 0) return;
+        setSelectedIndex((i) => Math.min(i + 1, filteredProducts.length - 1));
+      },
+    },
+    {
+      id: 'products-nav-up',
+      key: 'ArrowUp',
+      category: 'Page',
+      description: 'Highlight previous product row',
+      priority: 15,
+      handler: () => {
+        if (filteredProducts.length === 0) return;
+        setSelectedIndex((i) => Math.max(i - 1, 0));
+      },
+    },
+    {
+      id: 'products-edit-selected',
+      key: 'enter',
+      category: 'Page',
+      description: 'Edit highlighted product row',
+      priority: 15,
+      handler: () => {
+        if (!showForm && !editingId && selectedIndex >= 0 && filteredProducts[selectedIndex]) {
+          startEditingProduct(filteredProducts[selectedIndex]);
+        }
+      },
+    },
+  ]);
 
   if (loading) {
     return (
@@ -273,10 +386,29 @@ export function ProductList() {
           <div className="relative flex-1 sm:w-64">
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
             <input
+              ref={searchInputRef}
               type="text"
-              placeholder="Search products or HSN..."
+              placeholder="Search products or HSN... (/)"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setSelectedIndex(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setSearchQuery('');
+                  e.currentTarget.blur();
+                } else if (e.key === 'ArrowDown' && filteredProducts.length > 0) {
+                  e.preventDefault();
+                  setSelectedIndex((i) => Math.min(i + 1, filteredProducts.length - 1));
+                } else if (e.key === 'ArrowUp' && filteredProducts.length > 0) {
+                  e.preventDefault();
+                  setSelectedIndex((i) => Math.max(i - 1, 0));
+                } else if (e.key === 'Enter' && selectedIndex >= 0 && filteredProducts[selectedIndex]) {
+                  e.preventDefault();
+                  startEditingProduct(filteredProducts[selectedIndex]);
+                }
+              }}
               className="w-full pl-9 pr-4 py-2 border rounded-lg outline-none transition text-gray-900"
               style={{ borderColor: 'var(--color-border)' }}
               onFocus={(e) => (e.target.style.borderColor = 'var(--color-primary)')}
@@ -291,6 +423,7 @@ export function ProductList() {
                 ...emptyForm,
                 category_id: categoryFilter !== 'all' ? categoryFilter : '',
               });
+              setTimeout(() => addNameInputRef.current?.focus(), 0);
             }}
             className="btn-primary flex items-center gap-2 whitespace-nowrap px-5 py-2"
           >
@@ -341,6 +474,7 @@ export function ProductList() {
             <div className="lg:col-span-2">
               <label className="block text-xs font-semibold text-gray-500 mb-1">Product Name</label>
               <input
+                ref={addNameInputRef}
                 type="text"
                 placeholder="e.g. Amba Lonche"
                 value={formData.name}
@@ -407,6 +541,21 @@ export function ProductList() {
                 className={`${inputCls} min-h-[44px]`}
               />
             </div>
+            <div>
+              <label className="block text-xs font-semibold text-gray-500 mb-1">Unit</label>
+              <select
+                value={formData.unit}
+                onChange={(e) => setFormData({ ...formData, unit: e.target.value })}
+                className={`${inputCls} min-h-[44px]`}
+              >
+                <option value="Pcs">Pcs</option>
+                <option value="Dozen">Dozen</option>
+                <option value="Kg">Kg</option>
+                <option value="Ltr">Ltr</option>
+                <option value="Box">Box</option>
+                <option value="Pack">Pack</option>
+              </select>
+            </div>
           </div>
           <div className="flex flex-col md:flex-row gap-3 mt-4">
             <button
@@ -450,8 +599,9 @@ export function ProductList() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-200">
-                {filteredProducts.map((p) => {
+                {filteredProducts.map((p, rowIdx) => {
                   const isEditing = editingId === p.id;
+                  const isSelected = rowIdx === selectedIndex;
                   const catName =
                     categories.find((c) => String(c.id) === String(p.category_id))?.name || '—';
 
@@ -504,6 +654,18 @@ export function ProductList() {
                               className={`${inputCls} w-20 text-right`}
                               placeholder="Rate"
                             />
+                            <select
+                              value={formData.unit}
+                              onChange={(e) => setFormData({ ...formData, unit: e.target.value })}
+                              className={`${inputCls} w-24`}
+                            >
+                              <option value="Pcs">Pcs</option>
+                              <option value="Dozen">Dozen</option>
+                              <option value="Kg">Kg</option>
+                              <option value="Ltr">Ltr</option>
+                              <option value="Box">Box</option>
+                              <option value="Pack">Pack</option>
+                            </select>
                             <input
                               type="number"
                               value={formData.stock_qty}
@@ -538,15 +700,23 @@ export function ProductList() {
                   return (
                     <tr
                       key={p.id}
-                      className="hover:bg-gray-50 transition cursor-move group"
+                      onClick={() => setSelectedIndex(rowIdx)}
+                      className={`hover:bg-gray-50 transition cursor-move group ${isSelected ? 'bg-indigo-50/70 ring-1 ring-inset ring-indigo-300' : ''}`}
                       draggable={true}
                       onDragStart={(e) => handleDragStart(e, p)}
-                      title="Drag this product into the invoice table"
+                      title="Drag this product into the invoice table or press Enter to edit"
                     >
                       <td className="px-4 py-3 text-gray-400 group-hover:text-purple-500">
                         <GripVertical className="w-5 h-5" />
                       </td>
-                      <td className="px-4 py-3 font-semibold text-gray-800">{p.name}</td>
+                      <td className="px-4 py-3 font-semibold text-gray-800">
+                        <span>{p.name}</span>
+                        {p.unit && p.unit !== 'Pcs' && (
+                          <span className="ml-2 text-xs font-medium px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                            {p.unit}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-4 py-3 text-gray-500 font-mono text-sm">{p.hsn || '—'}</td>
                       <td className="px-4 py-3 text-sm text-gray-600">
                         {catName !== '—' && (

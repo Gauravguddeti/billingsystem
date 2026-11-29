@@ -82,6 +82,14 @@ input::placeholder, textarea::placeholder {
 }
 .btn-ghost-danger:hover { background: #FEF2F2; }
 
+button:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
 /* Stat card label */
 .stat-label {
   font-size: 11px;

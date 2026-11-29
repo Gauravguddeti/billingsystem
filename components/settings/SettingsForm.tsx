@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Plus, Edit2, Trash2, Star, Check } from 'lucide-react';
 import { notifyDataChanged, useRealtimeSync } from '@/lib/realtime-sync';
+import { useEscapeLayer, useRegisterShortcuts } from '@/hooks/useShortcuts';
 
 interface Business {
   id: string;
@@ -202,6 +203,49 @@ export function SettingsForm() {
     await loadSettings(true);
     notifyDataChanged(['categories', 'products']);
   };
+
+  useEscapeLayer(
+    showBizForm || showCatForm,
+    () => {
+      if (showCatForm) {
+        setShowCatForm(false);
+        setEditingCat(null);
+      } else if (showBizForm) {
+        setShowBizForm(false);
+        setEditingBiz(null);
+      }
+    },
+    65
+  );
+
+  useRegisterShortcuts([
+    {
+      id: 'settings-save-s',
+      key: 's',
+      ctrlOrMeta: true,
+      allowInInputs: true,
+      category: 'Page',
+      description: 'Save open business or category form',
+      priority: 30,
+      handler: () => {
+        if (showCatForm) void saveCategory();
+        else if (showBizForm) void saveBusiness();
+      },
+    },
+    {
+      id: 'settings-save-enter',
+      key: 'enter',
+      ctrlOrMeta: true,
+      allowInInputs: true,
+      category: 'Page',
+      description: 'Save open business or category form',
+      priority: 30,
+      handler: () => {
+        if (showCatForm) void saveCategory();
+        else if (showBizForm) void saveBusiness();
+      },
+    },
+  ]);
 
   if (loading) {
     return (

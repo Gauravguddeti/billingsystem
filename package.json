@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "test": "tsx scripts/test-billing-system.ts",
+    "test:ai": "tsx scripts/test-ai-workflows.ts",
     "migrate": "npx tsx scripts/migrate-clerk.ts"
   },
   "dependencies": {
