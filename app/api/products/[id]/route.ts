@@ -1,10 +1,12 @@
 import { NextRequest } from 'next/server';
-import { sql } from '@/lib/db';
+import { queryAsTenant } from '@/lib/db';
 import {
-  getErrorMessage,
   getPgErrorCode,
+  isPositiveIntId,
+  isUuid,
   jsonNoStore,
   requireAuthUser,
+  serverErrorJson,
 } from '@/lib/api-auth';
 
 interface UpdateProductBody {
@@ -26,12 +28,19 @@ export async function PUT(
     const { user } = authResult;
     const { id } = await params;
 
-    const existing = await sql`
-      SELECT id, name
-      FROM product_rates
-      WHERE id = ${id} AND user_id = ${user.id}
-      LIMIT 1
-    `;
+    if (!isUuid(id)) {
+      return jsonNoStore({ error: 'Invalid product ID' }, 400);
+    }
+
+    const existing = await queryAsTenant<{ id: string; name: string }>(
+      user.id,
+      (txn) => txn`
+        SELECT id, name
+        FROM product_rates
+        WHERE id = ${id}::uuid AND user_id = ${user.id}
+        LIMIT 1
+      `
+    );
     if (existing.length === 0) {
       return jsonNoStore({ error: 'Product not found or unauthorized' }, 404);
     }
@@ -69,9 +78,16 @@ export async function PUT(
 
     let categoryId: string | null = null;
     if (body.category_id !== undefined && body.category_id !== null && String(body.category_id).trim() !== '') {
-      const catCheck = await sql`
-        SELECT id FROM categories WHERE id::text = ${String(body.category_id)} AND user_id = ${user.id} LIMIT 1
-      `;
+      const rawCatId = String(body.category_id).trim();
+      if (!isPositiveIntId(rawCatId)) {
+        return jsonNoStore({ error: 'Invalid category ID' }, 400);
+      }
+      const catCheck = await queryAsTenant<{ id: string }>(
+        user.id,
+        (txn) => txn`
+          SELECT id::text AS id FROM categories WHERE id = ${rawCatId}::bigint AND user_id = ${user.id} LIMIT 1
+        `
+      );
       if (catCheck.length === 0) {
         return jsonNoStore({ error: 'Invalid category selected' }, 400);
       }
@@ -79,46 +95,54 @@ export async function PUT(
     }
 
     const existingOriginalName = String(existing[0].name || '');
-    const conflictCheck = await sql`
-      SELECT id, name
-      FROM product_rates
-      WHERE user_id = ${user.id}
-        AND id != ${id}
-        AND LOWER(TRIM(name)) = LOWER(${cleanName})
-      LIMIT 1
-    `;
+    const conflictCheck = await queryAsTenant<{ id: string; name: string }>(
+      user.id,
+      (txn) => txn`
+        SELECT id, name
+        FROM product_rates
+        WHERE user_id = ${user.id}
+          AND id != ${id}::uuid
+          AND LOWER(TRIM(name)) = LOWER(${cleanName})
+        LIMIT 1
+      `
+    );
 
     let targetName = cleanName;
     if (conflictCheck.length > 0) {
-      // Block renaming to another distinct product's name, but allow updating price/category
-      // on legacy trailing-space duplicate rows without breaking existing data.
       if (existingOriginalName.trim().toLowerCase() !== cleanName.toLowerCase()) {
         return jsonNoStore({ error: 'Another product with this name already exists' }, 409);
       }
-      const exactSameTextConflict = await sql`
-        SELECT id FROM product_rates
-        WHERE user_id = ${user.id} AND id != ${id} AND name = ${cleanName}
-        LIMIT 1
-      `;
+      const exactSameTextConflict = await queryAsTenant(
+        user.id,
+        (txn) => txn`
+          SELECT id FROM product_rates
+          WHERE user_id = ${user.id} AND id != ${id}::uuid AND name = ${cleanName}
+          LIMIT 1
+        `
+      );
       if (exactSameTextConflict.length > 0) {
         targetName = existingOriginalName;
       }
     }
 
-    const cleanHsn = typeof body.hsn === 'string' && body.hsn.trim() ? body.hsn.trim() : '33074100';
+    const cleanHsn =
+      typeof body.hsn === 'string' && body.hsn.trim() ? body.hsn.trim().slice(0, 20) : '33074100';
 
-    const updatedProduct = await sql`
-      UPDATE product_rates SET
-        name = ${targetName},
-        rate = ${cleanRate},
-        mrp = ${cleanMrp},
-        hsn = ${cleanHsn},
-        category_id = ${categoryId},
-        stock_qty = ${cleanStock},
-        updated_at = NOW()
-      WHERE id = ${id} AND user_id = ${user.id}
-      RETURNING *
-    `;
+    const updatedProduct = await queryAsTenant(
+      user.id,
+      (txn) => txn`
+        UPDATE product_rates SET
+          name = ${targetName},
+          rate = ${cleanRate},
+          mrp = ${cleanMrp},
+          hsn = ${cleanHsn},
+          category_id = ${categoryId},
+          stock_qty = ${cleanStock},
+          updated_at = NOW()
+        WHERE id = ${id}::uuid AND user_id = ${user.id}
+        RETURNING *
+      `
+    );
 
     if (updatedProduct.length === 0) {
       return jsonNoStore({ error: 'Product not found or unauthorized' }, 404);
@@ -126,11 +150,10 @@ export async function PUT(
 
     return jsonNoStore(updatedProduct[0]);
   } catch (error) {
-    console.error('PUT /api/products/[id] error:', error);
     if (getPgErrorCode(error) === '23505') {
       return jsonNoStore({ error: 'Another product with this name already exists' }, 409);
     }
-    return jsonNoStore({ error: getErrorMessage(error) }, 500);
+    return serverErrorJson('PUT /api/products/[id] error:', error);
   }
 }
 
@@ -144,18 +167,24 @@ export async function DELETE(
     const { user } = authResult;
     const { id } = await params;
 
-    const deleted = await sql`
-      DELETE FROM product_rates
-      WHERE id = ${id} AND user_id = ${user.id}
-      RETURNING id
-    `;
+    if (!isUuid(id)) {
+      return jsonNoStore({ error: 'Invalid product ID' }, 400);
+    }
+
+    const deleted = await queryAsTenant(
+      user.id,
+      (txn) => txn`
+        DELETE FROM product_rates
+        WHERE id = ${id}::uuid AND user_id = ${user.id}
+        RETURNING id
+      `
+    );
     if (deleted.length === 0) {
       return jsonNoStore({ error: 'Product not found or unauthorized' }, 404);
     }
 
     return jsonNoStore({ success: true, deletedId: id });
   } catch (error) {
-    console.error('DELETE /api/products/[id] error:', error);
-    return jsonNoStore({ error: getErrorMessage(error) }, 500);
+    return serverErrorJson('DELETE /api/products/[id] error:', error);
   }
 }

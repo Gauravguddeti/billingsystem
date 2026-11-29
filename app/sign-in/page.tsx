@@ -1,5 +1,6 @@
 'use client';
 import { authClient } from '@/lib/auth/client';
+import { clearAllClientBillingStorage, syncActiveBrowserUser } from '@/lib/client-storage';
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 
@@ -55,28 +56,31 @@ export default function SignInPage() {
                 rememberMe,
               });
               if (retryError) {
-                setError(
-                  `Migration done but sign in failed: ${retryError.message || 'Unknown error'}`
-                );
+                setError('Invalid email or password');
               } else {
+                const { data: sess } = await authClient.getSession();
+                if (sess?.user?.id) syncActiveBrowserUser(sess.user.id);
+                else clearAllClientBillingStorage();
                 router.push('/');
                 router.refresh();
               }
-            } catch (retryE) {
-              const msg = retryE instanceof Error ? retryE.message : 'Unknown error';
-              setError(`Migration done but sign in failed: ${msg}`);
+            } catch {
+              setError('Sign in failed. Please try again.');
             }
           } else {
             const errData = (await migrateRes.json().catch(() => ({}))) as { error?: string };
             setError(errData.error || 'Invalid email or password');
           }
         } catch {
-          setError('Failed to reach migration server');
+          setError('Failed to reach authentication server');
         }
       } else {
         setError(authError.message || 'Sign in failed');
       }
     } else {
+      const { data: sess } = await authClient.getSession();
+      if (sess?.user?.id) syncActiveBrowserUser(sess.user.id);
+      else clearAllClientBillingStorage();
       router.push('/');
       router.refresh();
     }

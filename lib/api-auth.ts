@@ -5,6 +5,17 @@ export const NO_STORE_HEADERS: Record<string, string> = {
   'Cache-Control': 'private, no-store, must-revalidate',
 };
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const POSITIVE_INT_RE = /^[1-9][0-9]{0,17}$/;
+
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_RE.test(value.trim());
+}
+
+export function isPositiveIntId(value: unknown): value is string {
+  return typeof value === 'string' && POSITIVE_INT_RE.test(value.trim());
+}
+
 export function jsonNoStore(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: NO_STORE_HEADERS });
 }
@@ -16,6 +27,19 @@ export function getErrorMessage(error: unknown, fallback = 'Internal Server Erro
     if (typeof msg === 'string' && msg) return msg;
   }
   return fallback;
+}
+
+/**
+ * Logs full error details server-side and returns a sanitized 500 JSON response
+ * so internal Postgres/driver details never leak to API clients.
+ */
+export function serverErrorJson(
+  context: string,
+  error: unknown,
+  publicMessage = 'Internal server error'
+): Response {
+  console.error(context, error);
+  return jsonNoStore({ error: publicMessage }, 500);
 }
 
 export function getPgErrorCode(error: unknown): string | undefined {

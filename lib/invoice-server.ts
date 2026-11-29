@@ -1,6 +1,6 @@
 import { NeonQueryFunctionInTransaction, NeonQueryInTransaction } from '@neondatabase/serverless';
-import { sql } from '@/lib/db';
-import { jsonNoStore } from '@/lib/api-auth';
+import { queryAsTenant } from '@/lib/db';
+import { isPositiveIntId, jsonNoStore } from '@/lib/api-auth';
 import {
   formatDateOnly,
   numberToWords,
@@ -54,7 +54,7 @@ export type PrepareResult =
   | { prepared?: undefined; errorResponse: Response };
 
 /**
- * Validates and recalculates an invoice payload server-side, verifying category ownership.
+ * Validates and recalculates an invoice payload server-side, verifying category ownership under RLS.
  */
 export async function prepareInvoiceMutation(
   userId: string,
@@ -68,6 +68,36 @@ export async function prepareInvoiceMutation(
   if (customerName.length > 200) {
     return {
       errorResponse: jsonNoStore({ error: 'Customer name too long (max 200 chars)' }, 400),
+    };
+  }
+
+  const customerAddress =
+    typeof body.customer_address === 'string' && body.customer_address.trim()
+      ? body.customer_address.trim()
+      : null;
+  if (customerAddress && customerAddress.length > 500) {
+    return {
+      errorResponse: jsonNoStore({ error: 'Customer address too long (max 500 chars)' }, 400),
+    };
+  }
+
+  const customerPhone =
+    typeof body.customer_phone === 'string' && body.customer_phone.trim()
+      ? body.customer_phone.trim()
+      : null;
+  if (customerPhone && customerPhone.length > 30) {
+    return {
+      errorResponse: jsonNoStore({ error: 'Customer phone too long (max 30 chars)' }, 400),
+    };
+  }
+
+  const customerGstin =
+    typeof body.customer_gstin === 'string' && body.customer_gstin.trim()
+      ? body.customer_gstin.trim()
+      : null;
+  if (customerGstin && customerGstin.length > 20) {
+    return {
+      errorResponse: jsonNoStore({ error: 'Customer GSTIN too long (max 20 chars)' }, 400),
     };
   }
 
@@ -89,17 +119,50 @@ export async function prepareInvoiceMutation(
     };
   }
 
+  for (const item of validItems) {
+    if (String(item.item_name).trim().length > 250) {
+      return {
+        errorResponse: jsonNoStore({ error: 'Item name too long (max 250 chars)' }, 400),
+      };
+    }
+    const qty = Number(item.quantity ?? 0);
+    const rate = Number(item.rate ?? 0);
+    const mrp = Number(item.mrp ?? 0);
+    if (!Number.isFinite(qty) || qty < 0 || qty > 1_000_000) {
+      return {
+        errorResponse: jsonNoStore({ error: 'Item quantity must be between 0 and 1,000,000' }, 400),
+      };
+    }
+    if (!Number.isFinite(rate) || rate < 0 || rate > 10_000_000) {
+      return {
+        errorResponse: jsonNoStore({ error: 'Item rate must be between 0 and 10,000,000' }, 400),
+      };
+    }
+    if (!Number.isFinite(mrp) || mrp < 0 || mrp > 10_000_000) {
+      return {
+        errorResponse: jsonNoStore({ error: 'Item MRP must be between 0 and 10,000,000' }, 400),
+      };
+    }
+  }
+
   let categoryId: string | null = null;
   if (
     body.category_id !== undefined &&
     body.category_id !== null &&
     String(body.category_id).trim() !== ''
   ) {
-    const catCheck = await sql`
-      SELECT id FROM categories
-      WHERE id::text = ${String(body.category_id)} AND user_id = ${userId}
-      LIMIT 1
-    `;
+    const rawCatId = String(body.category_id).trim();
+    if (!isPositiveIntId(rawCatId)) {
+      return { errorResponse: jsonNoStore({ error: 'Invalid category ID' }, 400) };
+    }
+    const catCheck = await queryAsTenant<{ id: string }>(
+      userId,
+      (txn) => txn`
+        SELECT id::text AS id FROM categories
+        WHERE id = ${rawCatId}::bigint AND user_id = ${userId}
+        LIMIT 1
+      `
+    );
     if (catCheck.length === 0) {
       return { errorResponse: jsonNoStore({ error: 'Invalid category selected' }, 400) };
     }
@@ -107,8 +170,10 @@ export async function prepareInvoiceMutation(
   }
 
   const taxInclusive = Boolean(body.tax_inclusive);
-  const discountAmt = Math.max(0, Number(body.discount_amount) || 0);
-  const discountPct = Math.max(0, Math.min(100, Number(body.discount) || 0));
+  const rawDiscAmt = Number(body.discount_amount ?? 0);
+  const rawDiscPct = Number(body.discount ?? 0);
+  const discountAmt = Number.isFinite(rawDiscAmt) ? Math.max(0, rawDiscAmt) : 0;
+  const discountPct = Number.isFinite(rawDiscPct) ? Math.max(0, Math.min(100, rawDiscPct)) : 0;
 
   const {
     processedItems,
@@ -124,13 +189,13 @@ export async function prepareInvoiceMutation(
   } = recalculateInvoiceTotals(validItems, taxInclusive, discountAmt, discountPct);
 
   const cleanItems = processedItems.map((item, idx) => ({
-    item_name: item.item_name,
-    hsn: item.hsn || '33074100',
+    item_name: item.item_name.slice(0, 250),
+    hsn: (item.hsn || '33074100').slice(0, 20),
     quantity: item.quantity,
-    unit: item.unit || 'Pcs',
+    unit: (item.unit || 'Pcs').slice(0, 20),
     rate: item.rate,
     free_qty: item.free_qty || 0,
-    free_unit: item.free_unit || 'Pcs',
+    free_unit: (item.free_unit || 'Pcs').slice(0, 20),
     discount: item.discount || 0,
     discount_amount: item.discount_amount || 0,
     base_amount: item.base_amount,
@@ -144,9 +209,9 @@ export async function prepareInvoiceMutation(
   return {
     prepared: {
       customerName,
-      customerAddress: body.customer_address?.trim() || null,
-      customerPhone: body.customer_phone?.trim() || null,
-      customerGstin: body.customer_gstin?.trim() || null,
+      customerAddress,
+      customerPhone,
+      customerGstin,
       taxInclusive,
       discountPct,
       subtotal,

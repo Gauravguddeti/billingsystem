@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { Receipt, LogOut } from 'lucide-react';
 import { authClient } from '@/lib/auth/client';
+import { clearAllClientBillingStorage, syncActiveBrowserUser } from '@/lib/client-storage';
 import { useRealtimeSync } from '@/lib/realtime-sync';
 import { Business } from '@/types';
 
@@ -28,6 +29,9 @@ export function Navbar() {
 
   useEffect(() => {
     authClient.getSession().then(({ data }) => {
+      if (data?.user?.id) {
+        syncActiveBrowserUser(data.user.id);
+      }
       setUser(data?.user ?? null);
       setIsLoaded(true);
     });
@@ -37,6 +41,7 @@ export function Navbar() {
   useRealtimeSync(['businesses', 'settings'], loadBusiness);
 
   const handleSignOut = async () => {
+    clearAllClientBillingStorage();
     await authClient.signOut();
     window.location.href = '/sign-in';
   };

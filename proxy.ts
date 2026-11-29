@@ -1,10 +1,11 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
-// ─── Simple in-memory rate limiter ────────────────────────────────────────────
-// Limits: 120 API requests per minute per IP (and tighter limit for auth migration).
+// ─── Simple per-instance in-memory rate limiter ───────────────────────────────
+// Protects against bursts/brute-force within each server instance.
 const RATE_LIMIT = 120;
 const AUTH_MIGRATE_LIMIT = 15;
+const AI_EXTRACT_LIMIT = 20;
 const RATE_WINDOW_MS = 60_000;
 
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
@@ -33,14 +34,78 @@ function getClientIp(request: NextRequest): string {
   );
 }
 
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function getAllowedOrigins(request: NextRequest): Set<string> {
+  const allowed = new Set<string>();
+  allowed.add(request.nextUrl.origin);
+
+  const host = request.headers.get('host');
+  if (host) {
+    allowed.add(`https://${host}`);
+    allowed.add(`http://${host}`);
+  }
+
+  const xfHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+  const xfProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
+  if (xfHost) {
+    if (xfProto) allowed.add(`${xfProto}://${xfHost}`);
+    allowed.add(`https://${xfHost}`);
+    allowed.add(`http://${xfHost}`);
+  }
+
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL;
+  if (appUrl) {
+    try {
+      allowed.add(new URL(appUrl).origin);
+    } catch {
+      // Ignore invalid env URL
+    }
+  }
+
+  return allowed;
+}
+
+function isSameOriginMutation(request: NextRequest): boolean {
+  const fetchSite = request.headers.get('sec-fetch-site');
+  if (fetchSite && fetchSite === 'cross-site') {
+    return false;
+  }
+
+  const allowed = getAllowedOrigins(request);
+  const origin = request.headers.get('origin');
+  if (origin) {
+    return allowed.has(origin);
+  }
+
+  const referer = request.headers.get('referer');
+  if (referer) {
+    try {
+      return allowed.has(new URL(referer).origin);
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function proxy(request: NextRequest) {
   const requestHeaders = new Headers(request.headers);
   const { pathname } = request.nextUrl;
+  const ip = getClientIp(request);
+
+  // ── CSRF / same-origin protection on mutating API calls ────────────────────
+  const isNeonAuthProxy = pathname.startsWith('/api/auth/') && pathname !== '/api/auth/migrate-user';
+  if (pathname.startsWith('/api/') && !isNeonAuthProxy && MUTATING_METHODS.has(request.method)) {
+    if (!isSameOriginMutation(request)) {
+      return NextResponse.json({ error: 'Cross-site request blocked' }, { status: 403 });
+    }
+  }
 
   // ── Auth routes: rate-limit legacy password migration & rewrite origin headers for Neon Auth ──
   if (pathname.startsWith('/api/auth/')) {
     if (pathname === '/api/auth/migrate-user') {
-      const ip = getClientIp(request);
       if (!checkRateLimit(`migrate:${ip}`, AUTH_MIGRATE_LIMIT)) {
         return NextResponse.json(
           { error: 'Too many login attempts. Please wait a minute and try again.' },
@@ -63,9 +128,14 @@ export function proxy(request: NextRequest) {
     return NextResponse.next({ request: { headers: requestHeaders } });
   }
 
-  // ── Rate limiting on all API routes ────────────────────────────────────────
+  // ── Rate limiting on API routes (tighter quota for AI extraction) ──────────
   if (pathname.startsWith('/api/')) {
-    const ip = getClientIp(request);
+    if (pathname === '/api/extract-order' && !checkRateLimit(`ai:${ip}`, AI_EXTRACT_LIMIT)) {
+      return NextResponse.json(
+        { error: 'AI extraction rate limit exceeded. Please wait a minute.' },
+        { status: 429, headers: { 'Retry-After': '60' } }
+      );
+    }
 
     if (!checkRateLimit(`api:${ip}`, RATE_LIMIT)) {
       return NextResponse.json(
@@ -87,7 +157,6 @@ export function proxy(request: NextRequest) {
     request.cookies.get('neon-auth.session_token');
 
   if (!token) {
-    // Return 401 JSON for API requests instead of HTML redirect
     if (pathname.startsWith('/api/')) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }

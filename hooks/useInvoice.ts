@@ -1,6 +1,11 @@
 import { useState, useEffect } from 'react';
 import { InvoiceItem } from '@/types';
 import { formatDateOnly, getLocalTodayDateString, normalizeInvoiceItem } from '@/lib/invoice-utils';
+import {
+  ACTIVE_USER_KEY,
+  getDraftStorageKey,
+  syncActiveBrowserUser,
+} from '@/lib/client-storage';
 
 export function createDefaultRow(): InvoiceItem {
   const id =
@@ -60,11 +65,14 @@ interface DraftPayload {
   savedAt?: string;
 }
 
-function readInitialDraft(initialInvoiceId?: string): {
+function readInitialDraft(
+  initialInvoiceId?: string,
+  userId?: string
+): {
   draft: DraftPayload | null;
   restored: boolean;
 } {
-  if (initialInvoiceId || typeof window === 'undefined') {
+  if (initialInvoiceId || !userId || typeof window === 'undefined') {
     return { draft: null, restored: false };
   }
 
@@ -77,7 +85,15 @@ function readInitialDraft(initialInvoiceId?: string): {
     return { draft: null, restored: false };
   }
 
-  const raw = localStorage.getItem('invoiceDraft');
+  // Never restore a draft belonging to a previous user on a shared browser
+  const activeUid = localStorage.getItem(ACTIVE_USER_KEY);
+  if (activeUid && activeUid !== userId) {
+    return { draft: null, restored: false };
+  }
+
+  const draftKey = getDraftStorageKey(userId);
+  if (!draftKey) return { draft: null, restored: false };
+  const raw = localStorage.getItem(draftKey);
   if (!raw) return { draft: null, restored: false };
 
   try {
@@ -92,11 +108,17 @@ function readInitialDraft(initialInvoiceId?: string): {
   }
 }
 
-export function useInvoice(initialInvoiceId?: string) {
+export function useInvoice(initialInvoiceId?: string, userId?: string) {
   const [initialState] = useState<{ draft: DraftPayload | null; restored: boolean }>(() =>
-    readInitialDraft(initialInvoiceId)
+    readInitialDraft(initialInvoiceId, userId)
   );
   const initialDraft = initialState.draft;
+
+  useEffect(() => {
+    if (userId) {
+      syncActiveBrowserUser(userId);
+    }
+  }, [userId]);
 
   const [customerName, setCustomerName] = useState(initialDraft?.customerName || '');
   const [customerPhone, setCustomerPhone] = useState(initialDraft?.customerPhone || '');
@@ -130,17 +152,19 @@ export function useInvoice(initialInvoiceId?: string) {
     initialDraft?.savedAt ? new Date(initialDraft.savedAt) : null
   );
 
-  // Debounced draft auto-save (skips edit mode and empty forms)
+  // Debounced per-user draft auto-save (skips edit mode, empty forms, or unauthenticated state)
   useEffect(() => {
-    if (isEditMode || editingInvoiceId) return;
+    const draftKey = getDraftStorageKey(userId);
+    if (!draftKey || isEditMode || editingInvoiceId) return;
     const hasContent = customerName.trim() || items.some((i) => i.item_name.trim());
     if (!hasContent) return;
 
     const timer = setTimeout(() => {
       const now = new Date();
       try {
+        syncActiveBrowserUser(userId!);
         localStorage.setItem(
-          'invoiceDraft',
+          draftKey,
           JSON.stringify({
             customerName,
             customerPhone,
@@ -163,6 +187,7 @@ export function useInvoice(initialInvoiceId?: string) {
 
     return () => clearTimeout(timer);
   }, [
+    userId,
     customerName,
     customerPhone,
     customerAddress,

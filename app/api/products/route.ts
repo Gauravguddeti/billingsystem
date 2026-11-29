@@ -1,10 +1,11 @@
 import { NextRequest } from 'next/server';
-import { sql } from '@/lib/db';
+import { queryAsTenant } from '@/lib/db';
 import {
-  getErrorMessage,
   getPgErrorCode,
+  isPositiveIntId,
   jsonNoStore,
   requireAuthUser,
+  serverErrorJson,
 } from '@/lib/api-auth';
 
 export async function GET() {
@@ -13,18 +14,20 @@ export async function GET() {
     if (authResult.errorResponse) return authResult.errorResponse;
     const { user } = authResult;
 
-    const data = await sql`
-      SELECT pr.*, c.name AS category_name
-      FROM product_rates pr
-      LEFT JOIN categories c
-        ON c.id::text = pr.category_id::text AND c.user_id = pr.user_id
-      WHERE pr.user_id = ${user.id}
-      ORDER BY pr.name ASC
-    `;
+    const data = await queryAsTenant(
+      user.id,
+      (txn) => txn`
+        SELECT pr.*, c.name AS category_name
+        FROM product_rates pr
+        LEFT JOIN categories c
+          ON c.id::text = pr.category_id::text AND c.user_id = pr.user_id
+        WHERE pr.user_id = ${user.id}
+        ORDER BY pr.name ASC
+      `
+    );
     return jsonNoStore(data);
   } catch (error) {
-    console.error('GET /api/products error:', error);
-    return jsonNoStore({ error: getErrorMessage(error) }, 500);
+    return serverErrorJson('GET /api/products error:', error);
   }
 }
 
@@ -76,46 +79,58 @@ export async function POST(request: NextRequest) {
 
     let categoryId: string | null = null;
     if (body.category_id !== undefined && body.category_id !== null && String(body.category_id).trim() !== '') {
-      const catCheck = await sql`
-        SELECT id FROM categories WHERE id::text = ${String(body.category_id)} AND user_id = ${user.id} LIMIT 1
-      `;
+      const rawCatId = String(body.category_id).trim();
+      if (!isPositiveIntId(rawCatId)) {
+        return jsonNoStore({ error: 'Invalid category ID' }, 400);
+      }
+      const catCheck = await queryAsTenant<{ id: string }>(
+        user.id,
+        (txn) => txn`
+          SELECT id::text AS id FROM categories WHERE id = ${rawCatId}::bigint AND user_id = ${user.id} LIMIT 1
+        `
+      );
       if (catCheck.length === 0) {
         return jsonNoStore({ error: 'Invalid category selected' }, 400);
       }
       categoryId = String(catCheck[0].id);
     }
 
-    // Prevent case-insensitive / whitespace duplicate products
-    const dupCheck = await sql`
-      SELECT id FROM product_rates
-      WHERE user_id = ${user.id} AND LOWER(TRIM(name)) = LOWER(${cleanName})
-      LIMIT 1
-    `;
+    const dupCheck = await queryAsTenant(
+      user.id,
+      (txn) => txn`
+        SELECT id FROM product_rates
+        WHERE user_id = ${user.id} AND LOWER(TRIM(name)) = LOWER(${cleanName})
+        LIMIT 1
+      `
+    );
     if (dupCheck.length > 0) {
       return jsonNoStore({ error: 'Product already exists' }, 409);
     }
 
-    const cleanHsn = typeof body.hsn === 'string' && body.hsn.trim() ? body.hsn.trim() : '33074100';
+    const cleanHsn =
+      typeof body.hsn === 'string' && body.hsn.trim() ? body.hsn.trim().slice(0, 20) : '33074100';
 
-    const newProduct = await sql`
-      INSERT INTO product_rates (user_id, name, rate, mrp, hsn, category_id, stock_qty)
-      VALUES (
-        ${user.id},
-        ${cleanName},
-        ${cleanRate},
-        ${cleanMrp},
-        ${cleanHsn},
-        ${categoryId},
-        ${cleanStock}
-      )
-      RETURNING *
-    `;
+    const newProduct = await queryAsTenant(
+      user.id,
+      (txn) => txn`
+        INSERT INTO product_rates (user_id, name, rate, mrp, hsn, category_id, stock_qty)
+        VALUES (
+          ${user.id},
+          ${cleanName},
+          ${cleanRate},
+          ${cleanMrp},
+          ${cleanHsn},
+          ${categoryId},
+          ${cleanStock}
+        )
+        RETURNING *
+      `
+    );
     return jsonNoStore(newProduct[0]);
   } catch (error) {
-    console.error('POST /api/products error:', error);
     if (getPgErrorCode(error) === '23505') {
       return jsonNoStore({ error: 'Product already exists' }, 409);
     }
-    return jsonNoStore({ error: getErrorMessage(error) }, 500);
+    return serverErrorJson('POST /api/products error:', error);
   }
 }

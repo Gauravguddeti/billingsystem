@@ -1,7 +1,7 @@
 import { neon } from '@neondatabase/serverless';
 import bcrypt from 'bcryptjs';
 import { NextRequest } from 'next/server';
-import { getErrorMessage, jsonNoStore } from '@/lib/api-auth';
+import { jsonNoStore, serverErrorJson } from '@/lib/api-auth';
 
 interface MigrateRequestBody {
   email?: string;
@@ -28,7 +28,7 @@ export async function POST(req: NextRequest) {
     const sql = neon(process.env.DATABASE_URL!);
     const appUrl = process.env.NEXT_PUBLIC_APP_URL || req.nextUrl.origin;
 
-    // Find user in old auth.users table (from Supabase/custom legacy auth)
+    // Find user in old auth.users table (legacy auth migration)
     const users = (await sql`
       SELECT id, email, encrypted_password
       FROM auth.users
@@ -36,17 +36,12 @@ export async function POST(req: NextRequest) {
       LIMIT 1
     `) as LegacyUserRow[];
 
-    if (users.length === 0) {
+    if (users.length === 0 || !users[0].encrypted_password) {
       return jsonNoStore({ error: 'Invalid email or password' }, 401);
     }
 
     const oldUser = users[0];
-
-    if (!oldUser.encrypted_password) {
-      return jsonNoStore({ error: 'No password set for this account' }, 401);
-    }
-
-    const valid = await bcrypt.compare(password, oldUser.encrypted_password);
+    const valid = await bcrypt.compare(password, oldUser.encrypted_password!);
     if (!valid) {
       return jsonNoStore({ error: 'Invalid email or password' }, 401);
     }
@@ -81,20 +76,19 @@ export async function POST(req: NextRequest) {
         return jsonNoStore({ success: true, alreadyExists: true });
       }
       console.error('[migrate-user] Neon Auth sign-up error:', errBody);
-      return jsonNoStore({ error: errBody.message || 'Migration failed' }, 500);
+      return jsonNoStore({ error: 'Authentication migration failed' }, 500);
     }
 
     if (neonUserId) {
       await sql`
         UPDATE user_profiles
         SET neon_auth_id = ${neonUserId}
-        WHERE id = ${oldUser.id}
+        WHERE id = ${oldUser.id} AND neon_auth_id IS NULL
       `;
     }
 
     return jsonNoStore({ success: true, message: 'User migrated' });
   } catch (error) {
-    console.error('[migrate-user] Error:', error);
-    return jsonNoStore({ error: getErrorMessage(error) }, 500);
+    return serverErrorJson('[migrate-user] Error:', error);
   }
 }

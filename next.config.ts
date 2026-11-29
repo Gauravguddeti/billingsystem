@@ -1,5 +1,7 @@
 import type { NextConfig } from "next";
 
+const isProd = process.env.NODE_ENV === 'production';
+
 const securityHeaders = [
   // Block clickjacking attacks
   { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
@@ -9,28 +11,31 @@ const securityHeaders = [
   { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
   // Disable unused browser features
   { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
-  // Force HTTPS for 1 year (only meaningful in prod)
+  // Force HTTPS for 1 year (meaningful in prod)
   { key: 'Strict-Transport-Security', value: 'max-age=31536000; includeSubDomains' },
-  // Content Security Policy — allow same-origin + Google Fonts
+  // Content Security Policy — disallow unsafe-eval in production & block plugins/base hijacking
   {
     key: 'Content-Security-Policy',
     value: [
       "default-src 'self'",
-      "script-src 'self' 'unsafe-inline' 'unsafe-eval'", // Next.js needs unsafe-eval in dev
+      isProd
+        ? "script-src 'self' 'unsafe-inline'"
+        : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com",
       "img-src 'self' data: blob:",
       "connect-src 'self' https://*.neon.tech wss://*.neon.tech",
       "frame-ancestors 'self'",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
     ].join('; '),
   },
 ];
 
 const nextConfig: NextConfig = {
-  // Compress responses
   compress: true,
 
-  // Security headers on all routes + strict no-store for mutable API responses
   async headers() {
     return [
       {
@@ -44,7 +49,6 @@ const nextConfig: NextConfig = {
     ];
   },
 
-  // Silence Turbopack vs Webpack warning on Vercel
   turbopack: {},
 };
 

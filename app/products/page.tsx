@@ -2,8 +2,13 @@ import React from 'react';
 import { Navbar } from '@/components/layout/Navbar';
 import { TabNav } from '@/components/layout/TabNav';
 import { ProductList } from '@/components/products/ProductList';
+import { requirePageSession } from '@/lib/page-auth';
 
-export default function ProductsPage() {
+export const dynamic = 'force-dynamic';
+
+export default async function ProductsPage() {
+  await requirePageSession();
+
   return (
     <>
       <Navbar />

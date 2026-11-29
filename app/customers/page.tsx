@@ -1,17 +1,12 @@
 import { Navbar } from '@/components/layout/Navbar';
 import { TabNav } from '@/components/layout/TabNav';
 import { CustomerList } from '@/components/customers/CustomerList';
-import { auth } from '@/lib/auth/server';
-import { redirect } from 'next/navigation';
+import { requirePageSession } from '@/lib/page-auth';
 
 export const dynamic = 'force-dynamic';
 
 export default async function CustomersPage() {
-  const { data: session } = await auth.getSession();
-
-  if (!session) {
-    redirect('/sign-in');
-  }
+  await requirePageSession();
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col print:bg-white">

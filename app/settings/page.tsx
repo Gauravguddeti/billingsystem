@@ -2,8 +2,13 @@ import React from 'react';
 import { Navbar } from '@/components/layout/Navbar';
 import { TabNav } from '@/components/layout/TabNav';
 import { SettingsForm } from '@/components/settings/SettingsForm';
+import { requirePageSession } from '@/lib/page-auth';
 
-export default function SettingsPage() {
+export const dynamic = 'force-dynamic';
+
+export default async function SettingsPage() {
+  await requirePageSession();
+
   return (
     <>
       <Navbar />

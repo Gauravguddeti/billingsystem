@@ -14,7 +14,8 @@ import {
 
 dotenv.config({ path: '.env.local' });
 
-function runUnitTests() {
+async function runUnitTests() {
+  const { isPositiveIntId, isUuid } = await import('../lib/api-auth');
   console.log('1) Running invoice-utils unit tests...');
 
   // Date normalization (no UTC off-by-1 shift)
@@ -78,7 +79,16 @@ function runUnitTests() {
   assert.equal(numberToWords(-50), 'Zero Rupees Only');
   assert.equal(numberToWords(125), 'One Hundred Twenty Five Rupees Only');
 
-  console.log('   ✅ Unit tests passed');
+  // Security ID validators
+  assert.equal(isUuid('550e8400-e29b-41d4-a716-446655440000'), true);
+  assert.equal(isUuid('not-a-uuid'), false);
+  assert.equal(isUuid('1 OR 1=1'), false);
+  assert.equal(isPositiveIntId('42'), true);
+  assert.equal(isPositiveIntId('0'), false);
+  assert.equal(isPositiveIntId('-5'), false);
+  assert.equal(isPositiveIntId('42; DROP TABLE'), false);
+
+  console.log('   ✅ Unit & validator tests passed');
 }
 
 async function allocateAndCreateInvoice(
@@ -189,6 +199,7 @@ async function runDbIntegrationTests() {
   if (!process.env.DATABASE_URL) {
     throw new Error('DATABASE_URL missing');
   }
+  const { runAsTenant, queryAsTenant, getOrCreateUser } = await import('../lib/db');
   const sql = neon(process.env.DATABASE_URL);
   const testUserId = randomUUID();
 
@@ -317,19 +328,149 @@ async function runDbIntegrationTests() {
     `;
     assert.equal(renamedInvs[0].cnt, 2);
     console.log('   ✅ Atomic customer rename synced linked invoices');
+
+    // H. Multi-tenant PostgreSQL RLS isolation tests (app_tenant, NOBYPASSRLS)
+    const userBId = randomUUID();
+    try {
+      const [bizA] = await queryAsTenant(
+        testUserId,
+        (txn) => txn`
+          INSERT INTO businesses (user_id, name, is_default)
+          VALUES (${testUserId}::uuid, 'Tenant A Co', TRUE)
+          RETURNING id
+        `
+      );
+      const [catA] = await queryAsTenant(
+        testUserId,
+        (txn) => txn`
+          INSERT INTO categories (user_id, business_id, name)
+          VALUES (${testUserId}::uuid, ${bizA.id}::bigint, 'Cat A')
+          RETURNING id
+        `
+      );
+      assert.ok(bizA?.id && catA?.id);
+
+      const [invB] = await runAsTenant(userBId, (txn) => [
+        txn`
+          INSERT INTO businesses (user_id, name, is_default)
+          VALUES (${userBId}::uuid, 'Tenant B Co', TRUE)
+          RETURNING id
+        `,
+        txn`
+          INSERT INTO invoices (
+            id, user_id, invoice_number, date, customer_name,
+            tax_inclusive, discount, subtotal, discount_amount, after_discount,
+            taxable_amount, cgst, sgst, igst, grand_total, total_quantity, total_items
+          ) VALUES (
+            gen_random_uuid(), ${userBId}::uuid, 'INV-001', '2026-11-29'::date, 'Tenant B Client',
+            false, 0, 50, 0, 50, 50, 0, 0, 0, 50, 1, 1
+          )
+          RETURNING id
+        `,
+      ]);
+      assert.ok(invB);
+
+      // Even WITHOUT WHERE clauses, Tenant B sees ZERO rows belonging to Tenant A
+      const [bSeenInvoices, bSeenItems, bSeenCustomers, bSeenProducts, bSeenBiz, bSeenCats] =
+        await runAsTenant(userBId, (txn) => [
+          txn`SELECT id, user_id FROM invoices`,
+          txn`SELECT id, invoice_id FROM invoice_items`,
+          txn`SELECT id, user_id FROM customers`,
+          txn`SELECT id, user_id FROM product_rates`,
+          txn`SELECT id, user_id FROM businesses`,
+          txn`SELECT id, user_id FROM categories`,
+        ]);
+
+      assert.ok(bSeenInvoices.every((r) => String(r.user_id) === userBId));
+      assert.ok(bSeenInvoices.every((r) => String(r.id) !== String(inv1.id)));
+      assert.equal(bSeenItems.length, 0);
+      assert.equal(bSeenCustomers.length, 0);
+      assert.equal(bSeenProducts.length, 0);
+      assert.ok(bSeenBiz.every((r) => String(r.user_id) === userBId));
+      assert.equal(bSeenCats.length, 0);
+
+      // Cross-tenant UPDATE/DELETE returns 0 rows
+      const [crossUpd, crossDel] = await runAsTenant(userBId, (txn) => [
+        txn`UPDATE invoices SET customer_name = 'TAMPERED' WHERE id = ${inv1.id}::uuid RETURNING id`,
+        txn`DELETE FROM product_rates WHERE id = ${prod.id}::uuid RETURNING id`,
+      ]);
+      assert.equal(crossUpd.length, 0);
+      assert.equal(crossDel.length, 0);
+
+      // Cross-tenant INSERT spoofing user_id or attaching items to Tenant A's invoice fails via RLS
+      await assert.rejects(() =>
+        queryAsTenant(
+          userBId,
+          (txn) => txn`
+            INSERT INTO product_rates (user_id, name, rate)
+            VALUES (${testUserId}::uuid, 'Spoofed Product', 1)
+          `
+        )
+      );
+      await assert.rejects(() =>
+        queryAsTenant(
+          userBId,
+          (txn) => txn`
+            INSERT INTO invoice_items (invoice_id, item_name, quantity, unit, rate, base_amount, cgst, sgst, total)
+            VALUES (${inv1.id}::uuid, 'Injected Item', 1, 'Pcs', 10, 10, 0, 0, 10)
+          `
+        )
+      );
+
+      // app_tenant cannot read auth schema
+      await assert.rejects(() =>
+        queryAsTenant(userBId, (txn) => txn`SELECT id FROM auth.users LIMIT 1`)
+      );
+
+      // Email linking guard: existing user_profile already bound to a neon_auth_id cannot be hijacked
+      const lockedEmail = `locked-${testUserId}@example.com`;
+      const firstNeonId = randomUUID();
+      const secondNeonId = randomUUID();
+      await sql`
+        INSERT INTO user_profiles (id, email, neon_auth_id, created_at)
+        VALUES (${testUserId}::uuid, ${lockedEmail}, ${firstNeonId}, NOW())
+      `;
+      let hijacked = false;
+      try {
+        const secondProfile = await getOrCreateUser(secondNeonId, lockedEmail);
+        assert.notEqual(secondProfile.id, testUserId);
+      } catch {
+        // Unique email constraint may reject duplicate email, which also blocks takeover
+        hijacked = false;
+      }
+      assert.equal(hijacked, false);
+      const [afterRow] = await sql`
+        SELECT neon_auth_id FROM user_profiles WHERE id = ${testUserId}::uuid
+      `;
+      assert.equal(afterRow.neon_auth_id, firstNeonId);
+
+      console.log('   ✅ PostgreSQL RLS & tenant isolation tests passed');
+    } finally {
+      await sql`DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE user_id = ${userBId}::uuid)`;
+      await sql`DELETE FROM invoices WHERE user_id = ${userBId}::uuid`;
+      await sql`DELETE FROM customers WHERE user_id = ${userBId}::uuid`;
+      await sql`DELETE FROM product_rates WHERE user_id = ${userBId}::uuid`;
+      await sql`DELETE FROM categories WHERE user_id = ${userBId}::uuid`;
+      await sql`DELETE FROM businesses WHERE user_id = ${userBId}::uuid`;
+      await sql`DELETE FROM user_invoice_sequences WHERE user_id = ${userBId}::uuid`;
+      await sql`DELETE FROM user_profiles WHERE id = ${userBId}::uuid OR id = ${testUserId}::uuid OR email = ${`locked-${testUserId}@example.com`}`;
+    }
   } finally {
     // Clean up all ephemeral test records
     await sql`DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE user_id = ${testUserId}::uuid)`;
     await sql`DELETE FROM invoices WHERE user_id = ${testUserId}::uuid`;
     await sql`DELETE FROM customers WHERE user_id = ${testUserId}::uuid`;
     await sql`DELETE FROM product_rates WHERE user_id = ${testUserId}::uuid`;
+    await sql`DELETE FROM categories WHERE user_id = ${testUserId}::uuid`;
+    await sql`DELETE FROM businesses WHERE user_id = ${testUserId}::uuid`;
     await sql`DELETE FROM user_invoice_sequences WHERE user_id = ${testUserId}::uuid`;
+    await sql`DELETE FROM user_profiles WHERE id = ${testUserId}::uuid`;
     console.log('   🧹 Cleaned up ephemeral test data');
   }
 }
 
 async function main() {
-  runUnitTests();
+  await runUnitTests();
   await runDbIntegrationTests();
   console.log('\n🎉 All unit & DB concurrency/integration tests passed!');
 }

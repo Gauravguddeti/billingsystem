@@ -1,11 +1,13 @@
 import { randomUUID } from 'crypto';
 import { NextRequest } from 'next/server';
-import { sql } from '@/lib/db';
+import { queryAsTenant, runAsTenant } from '@/lib/db';
 import {
-  getErrorMessage,
   getPgErrorCode,
+  isPositiveIntId,
+  isUuid,
   jsonNoStore,
   requireAuthUser,
+  serverErrorJson,
 } from '@/lib/api-auth';
 import {
   buildInsertItemsQuery,
@@ -46,38 +48,40 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    const data = await sql`
-      SELECT
-        id, user_id, business_id, category_id, invoice_number,
-        date::text AS date,
-        customer_name, customer_address, customer_gstin, customer_phone,
-        tax_inclusive, discount, subtotal, discount_amount, after_discount,
-        taxable_amount, cgst, sgst, igst, grand_total, total_quantity, total_items,
-        amount_words, payment_status, paid_at, amount_paid,
-        payment_date::text AS payment_date,
-        payment_notes, type, reference_invoice_id, is_deleted, created_at, updated_at
-      FROM invoices
-      WHERE user_id = ${user.id}
-        AND COALESCE(is_deleted, false) = false
-        AND (${from}::date IS NULL OR date >= ${from}::date)
-        AND (${to}::date IS NULL OR date <= ${to}::date)
-        AND (${paymentStatus}::text IS NULL OR COALESCE(payment_status, 'unpaid') = ${paymentStatus})
-        AND (${docType}::text IS NULL OR COALESCE(type, 'invoice') = ${docType})
-      ORDER BY
-        date DESC,
-        CASE
-          WHEN invoice_number ~ '^INV-[0-9]+$'
-          THEN substring(invoice_number from '^INV-([0-9]+)$')::bigint
-          ELSE 0
-        END DESC,
-        created_at DESC
-      LIMIT ${safeLimit}
-    `;
+    const data = await queryAsTenant(
+      user.id,
+      (txn) => txn`
+        SELECT
+          id, user_id, business_id, category_id, invoice_number,
+          date::text AS date,
+          customer_name, customer_address, customer_gstin, customer_phone,
+          tax_inclusive, discount, subtotal, discount_amount, after_discount,
+          taxable_amount, cgst, sgst, igst, grand_total, total_quantity, total_items,
+          amount_words, payment_status, paid_at, amount_paid,
+          payment_date::text AS payment_date,
+          payment_notes, type, reference_invoice_id, is_deleted, created_at, updated_at
+        FROM invoices
+        WHERE user_id = ${user.id}
+          AND COALESCE(is_deleted, false) = false
+          AND (${from}::date IS NULL OR date >= ${from}::date)
+          AND (${to}::date IS NULL OR date <= ${to}::date)
+          AND (${paymentStatus}::text IS NULL OR COALESCE(payment_status, 'unpaid') = ${paymentStatus})
+          AND (${docType}::text IS NULL OR COALESCE(type, 'invoice') = ${docType})
+        ORDER BY
+          date DESC,
+          CASE
+            WHEN invoice_number ~ '^INV-[0-9]+$'
+            THEN substring(invoice_number from '^INV-([0-9]+)$')::bigint
+            ELSE 0
+          END DESC,
+          created_at DESC
+        LIMIT ${safeLimit}
+      `
+    );
 
     return jsonNoStore(data);
   } catch (error) {
-    console.error('GET /api/invoices error:', error);
-    return jsonNoStore({ error: getErrorMessage(error) }, 500);
+    return serverErrorJson('GET /api/invoices error:', error);
   }
 }
 
@@ -101,44 +105,61 @@ export async function POST(request: NextRequest) {
     const useAutoNumber = body.auto_number === true || requestedNumber.length === 0;
     const docType = body.type === 'credit_note' ? 'credit_note' : 'invoice';
 
-    // Validate optional business ownership or attach default business
+    // Validate optional business ownership or attach default business under RLS
     let businessId: string | null = null;
     if (
       body.business_id !== undefined &&
       body.business_id !== null &&
       String(body.business_id).trim() !== ''
     ) {
-      const bizCheck = await sql`
-        SELECT id FROM businesses
-        WHERE id::text = ${String(body.business_id)} AND user_id = ${user.id}
-        LIMIT 1
-      `;
+      const rawBizId = String(body.business_id).trim();
+      if (!isPositiveIntId(rawBizId)) {
+        return jsonNoStore({ error: 'Invalid business ID' }, 400);
+      }
+      const bizCheck = await queryAsTenant<{ id: string }>(
+        user.id,
+        (txn) => txn`
+          SELECT id::text AS id FROM businesses
+          WHERE id = ${rawBizId}::bigint AND user_id = ${user.id}
+          LIMIT 1
+        `
+      );
       if (bizCheck.length === 0) {
         return jsonNoStore({ error: 'Invalid business selected' }, 400);
       }
       businessId = String(bizCheck[0].id);
     } else {
-      const defaultBiz = await sql`
-        SELECT id FROM businesses
-        WHERE user_id = ${user.id}
-        ORDER BY is_default DESC, created_at ASC
-        LIMIT 1
-      `;
+      const defaultBiz = await queryAsTenant<{ id: string }>(
+        user.id,
+        (txn) => txn`
+          SELECT id::text AS id FROM businesses
+          WHERE user_id = ${user.id}
+          ORDER BY is_default DESC, created_at ASC
+          LIMIT 1
+        `
+      );
       if (defaultBiz.length > 0) {
         businessId = String(defaultBiz[0].id);
       }
     }
 
-    // Validate optional credit note reference invoice ownership
+    // Validate optional credit note reference invoice ownership under RLS
     let refInvoiceId: string | null = null;
     if (body.reference_invoice_id && String(body.reference_invoice_id).trim() !== '') {
-      const refCheck = await sql`
-        SELECT id FROM invoices
-        WHERE id = ${String(body.reference_invoice_id)}
-          AND user_id = ${user.id}
-          AND COALESCE(is_deleted, false) = false
-        LIMIT 1
-      `;
+      const rawRefId = String(body.reference_invoice_id).trim();
+      if (!isUuid(rawRefId)) {
+        return jsonNoStore({ error: 'Invalid referenced invoice ID' }, 400);
+      }
+      const refCheck = await queryAsTenant<{ id: string }>(
+        user.id,
+        (txn) => txn`
+          SELECT id::text AS id FROM invoices
+          WHERE id = ${rawRefId}::uuid
+            AND user_id = ${user.id}
+            AND COALESCE(is_deleted, false) = false
+          LIMIT 1
+        `
+      );
       if (refCheck.length === 0) {
         return jsonNoStore({ error: 'Referenced invoice not found' }, 400);
       }
@@ -149,7 +170,7 @@ export async function POST(request: NextRequest) {
     let createdInvoice: Record<string, unknown> | undefined;
 
     if (useAutoNumber) {
-      const txResults = await sql.transaction((txn) => [
+      const txResults = await runAsTenant(user.id, (txn) => [
         txn`SELECT pg_advisory_xact_lock(hashtext(${user.id}))`,
         txn`
           INSERT INTO user_invoice_sequences (user_id, last_sequence, updated_at)
@@ -197,10 +218,10 @@ export async function POST(request: NextRequest) {
         buildInsertItemsQuery(txn, invoiceId, p.itemsJson),
         buildUpsertCustomerQuery(txn, user.id, p),
       ]);
-      createdInvoice = txResults[2]?.[0] as Record<string, unknown> | undefined;
+      createdInvoice = txResults[2]?.[0];
     } else {
       const customSeq = parseInvoiceSequenceNumber(requestedNumber);
-      const txResults = await sql.transaction((txn) => {
+      const txResults = await runAsTenant(user.id, (txn) => {
         const queries = [
           txn`SELECT pg_advisory_xact_lock(hashtext(${user.id}))`,
           txn`
@@ -229,7 +250,7 @@ export async function POST(request: NextRequest) {
         }
         return queries;
       });
-      createdInvoice = txResults[1]?.[0] as Record<string, unknown> | undefined;
+      createdInvoice = txResults[1]?.[0];
     }
 
     if (!createdInvoice) {
@@ -238,13 +259,12 @@ export async function POST(request: NextRequest) {
 
     return jsonNoStore(createdInvoice);
   } catch (error) {
-    console.error('POST /api/invoices error:', error);
     if (getPgErrorCode(error) === '23505') {
       return jsonNoStore(
         { error: 'Invoice number already exists. Please use a unique number.' },
         409
       );
     }
-    return jsonNoStore({ error: getErrorMessage(error) }, 500);
+    return serverErrorJson('POST /api/invoices error:', error);
   }
 }

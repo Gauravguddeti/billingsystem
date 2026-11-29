@@ -14,6 +14,7 @@ import {
   numberToWords,
 } from '@/lib/invoice-utils';
 import { notifyDataChanged, useRealtimeSync } from '@/lib/realtime-sync';
+import { getDraftStorageKey, LEGACY_DRAFT_KEY } from '@/lib/client-storage';
 import { InvoicePrint } from './InvoicePrint';
 import { ImportOrderButton, OrderBlock } from './ImportOrderButton';
 import { MultiOrderModal } from './MultiOrderModal';
@@ -42,7 +43,13 @@ function makeSnapshot(state: {
   return JSON.stringify(state);
 }
 
-export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string }) {
+export function InvoiceForm({
+  initialInvoiceId,
+  userId,
+}: {
+  initialInvoiceId?: string;
+  userId?: string;
+}) {
   const router = useRouter();
   const isEditingExisting = Boolean(initialInvoiceId);
   const {
@@ -74,7 +81,7 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
     setCategoryId,
     lastSaved,
     setLastSaved,
-  } = useInvoice(initialInvoiceId);
+  } = useInvoice(initialInvoiceId, userId);
 
   const [invoiceNumber, setInvoiceNumber] = useState('INV-001');
   const [suggestedInvoiceNumber, setSuggestedInvoiceNumber] = useState('INV-001');
@@ -399,10 +406,16 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
     [customers]
   );
 
-  const proceedWithNewInvoice = async () => {
-    localStorage.removeItem('invoiceDraft');
+  const clearDraftKeys = useCallback(() => {
+    localStorage.removeItem(LEGACY_DRAFT_KEY);
+    const scopedKey = getDraftStorageKey(userId);
+    if (scopedKey) localStorage.removeItem(scopedKey);
     sessionStorage.removeItem('duplicateInvoice');
     sessionStorage.removeItem('creditNoteSource');
+  }, [userId]);
+
+  const proceedWithNewInvoice = async () => {
+    clearDraftKeys();
 
     if (isEditingExisting) {
       router.push('/invoice');
@@ -598,9 +611,7 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
       setInvoiceNumber(assignedNumber);
       setEditingInvoiceId(responseData.id);
       setIsDraftRestored(false);
-      localStorage.removeItem('invoiceDraft');
-      sessionStorage.removeItem('duplicateInvoice');
-      sessionStorage.removeItem('creditNoteSource');
+      clearDraftKeys();
 
       if (!wasEditingExisting) {
         setSavedSnapshot(

@@ -2,8 +2,13 @@ import React from 'react';
 import { Navbar } from '@/components/layout/Navbar';
 import { TabNav } from '@/components/layout/TabNav';
 import { HistoryList } from '@/components/history/HistoryList';
+import { requirePageSession } from '@/lib/page-auth';
 
-export default function HistoryPage() {
+export const dynamic = 'force-dynamic';
+
+export default async function HistoryPage() {
+  await requirePageSession();
+
   return (
     <>
       <Navbar />
