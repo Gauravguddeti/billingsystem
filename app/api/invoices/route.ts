@@ -1,244 +1,250 @@
-import { auth } from '@/lib/auth/server';
-import { sql, getOrCreateUser } from '@/lib/db';
+import { randomUUID } from 'crypto';
 import { NextRequest } from 'next/server';
-import { numberToWords } from '@/lib/invoice-utils';
-
-// ─── Server-side total recalculation (prevents client-side tampering) ──────────
-function recalculateInvoiceTotals(items: any[], taxInclusive: boolean, discountAmt: number, discountPct: number) {
-  let subtotal = 0;
-  let totalQty = 0;
-
-  const cleanItems = items.map((item: any) => {
-    const qty = Math.max(0, Number(item.quantity) || 0);
-    const rate = Math.max(0, Number(item.rate) || 0);
-    const itemDiscPct = Math.max(0, Math.min(100, Number(item.discount) || 0));
-    const itemDiscAmt = Math.max(0, Number(item.discount_amount) || 0);
-
-    const gross = qty * rate;
-    let sellingRate: number;
-    if (itemDiscAmt > 0) {
-      sellingRate = Math.max(0, rate - itemDiscAmt);
-    } else {
-      sellingRate = rate - (rate * itemDiscPct / 100);
-    }
-    const afterItemDisc = sellingRate * qty;
-    const base = taxInclusive ? afterItemDisc * (100 / 105) : afterItemDisc;
-
-    if (item.item_name) {
-      subtotal += base;
-      totalQty += qty;
-    }
-
-    return {
-      item_name: String(item.item_name || '').trim(),
-      hsn: String(item.hsn || '33074100').trim(),
-      quantity: qty,
-      unit: String(item.unit || 'Pcs'),
-      rate,
-      free_qty: Math.max(0, Number(item.free_qty) || 0),
-      free_unit: String(item.free_unit || 'Pcs'),
-      discount: itemDiscPct,
-      discount_amount: itemDiscAmt,
-      base_amount: base,
-      cgst: 0,
-      sgst: 0,
-      total: afterItemDisc,
-      mrp: Math.max(0, Number(item.mrp) || 0),
-    };
-  });
-
-  const effectiveDiscAmt = discountAmt > 0 ? discountAmt : (subtotal * discountPct / 100);
-  const afterDisc = Math.max(0, subtotal - effectiveDiscAmt);
-  const taxableAmount = afterDisc;
-
-  let cgstTotal = 0, sgstTotal = 0, igstTotal = 0, grandTotal = 0;
-  if (taxInclusive) {
-    cgstTotal = afterDisc * 0.025;
-    sgstTotal = afterDisc * 0.025;
-    grandTotal = afterDisc + cgstTotal + sgstTotal;
-  } else {
-    grandTotal = afterDisc;
-  }
-
-  return { cleanItems, subtotal, effectiveDiscAmt, afterDisc, taxableAmount, cgstTotal, sgstTotal, igstTotal, grandTotal, totalQty };
-}
+import { sql } from '@/lib/db';
+import {
+  getErrorMessage,
+  getPgErrorCode,
+  jsonNoStore,
+  requireAuthUser,
+} from '@/lib/api-auth';
+import {
+  buildInsertItemsQuery,
+  buildSyncSequenceQuery,
+  buildUpsertCustomerQuery,
+  InvoiceMutationPayload,
+  prepareInvoiceMutation,
+} from '@/lib/invoice-server';
+import { parseInvoiceSequenceNumber } from '@/lib/invoice-utils';
 
 export async function GET(request: NextRequest) {
   try {
-    const { data: session } = await auth.getSession();
-    if (!session) return Response.json({ error: 'Unauthorized' }, { status: 401 });
-    const user = await getOrCreateUser(session.user.id, session.user.email, session.user.name);
+    const authResult = await requireAuthUser();
+    if (authResult.errorResponse) return authResult.errorResponse;
+    const { user } = authResult;
 
     const searchParams = request.nextUrl.searchParams;
-    const from = searchParams.get('from');
-    const to = searchParams.get('to');
-    const limit = searchParams.get('limit');
-    const paymentStatus = searchParams.get('payment_status');
-    const type = searchParams.get('type');
+    const rawFrom = searchParams.get('from')?.trim() || null;
+    const rawTo = searchParams.get('to')?.trim() || null;
+    const rawLimit = searchParams.get('limit');
+    const rawPaymentStatus = searchParams.get('payment_status')?.trim() || null;
+    const rawType = searchParams.get('type')?.trim() || null;
 
-    let data;
-    if (limit) {
-      data = await sql`
-        SELECT * FROM invoices
-        WHERE user_id = ${user.id}
-        AND COALESCE(is_deleted, false) = false
-        ORDER BY created_at DESC
-        LIMIT ${parseInt(limit, 10)}
-      `;
-    } else if (from && to) {
-      if (paymentStatus && paymentStatus !== 'all') {
-        data = await sql`
-          SELECT * FROM invoices
-          WHERE user_id = ${user.id}
-          AND date >= ${from} AND date <= ${to}
-          AND payment_status = ${paymentStatus}
-          AND COALESCE(is_deleted, false) = false
-          ORDER BY created_at DESC
-        `;
-      } else {
-        data = await sql`
-          SELECT * FROM invoices
-          WHERE user_id = ${user.id}
-          AND date >= ${from} AND date <= ${to}
-          AND COALESCE(is_deleted, false) = false
-          ORDER BY created_at DESC
-        `;
-      }
-    } else {
-      if (paymentStatus && paymentStatus !== 'all') {
-        data = await sql`
-          SELECT * FROM invoices
-          WHERE user_id = ${user.id}
-          AND payment_status = ${paymentStatus}
-          AND COALESCE(is_deleted, false) = false
-          ORDER BY created_at DESC
-        `;
-      } else {
-        data = await sql`
-          SELECT * FROM invoices
-          WHERE user_id = ${user.id}
-          AND COALESCE(is_deleted, false) = false
-          ORDER BY created_at DESC
-        `;
+    const from = rawFrom && /^\d{4}-\d{2}-\d{2}$/.test(rawFrom) ? rawFrom : null;
+    const to = rawTo && /^\d{4}-\d{2}-\d{2}$/.test(rawTo) ? rawTo : null;
+    const paymentStatus =
+      rawPaymentStatus && ['unpaid', 'paid', 'partial'].includes(rawPaymentStatus)
+        ? rawPaymentStatus
+        : null;
+    const docType =
+      rawType && ['invoice', 'credit_note'].includes(rawType) ? rawType : null;
+
+    let safeLimit: number | null = null;
+    if (rawLimit !== null) {
+      const parsed = parseInt(rawLimit, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        safeLimit = Math.min(parsed, 1000);
       }
     }
 
-    return Response.json(data, {
-      headers: { 'Cache-Control': 'private, no-store' },
-    });
+    const data = await sql`
+      SELECT
+        id, user_id, business_id, category_id, invoice_number,
+        date::text AS date,
+        customer_name, customer_address, customer_gstin, customer_phone,
+        tax_inclusive, discount, subtotal, discount_amount, after_discount,
+        taxable_amount, cgst, sgst, igst, grand_total, total_quantity, total_items,
+        amount_words, payment_status, paid_at, amount_paid,
+        payment_date::text AS payment_date,
+        payment_notes, type, reference_invoice_id, is_deleted, created_at, updated_at
+      FROM invoices
+      WHERE user_id = ${user.id}
+        AND COALESCE(is_deleted, false) = false
+        AND (${from}::date IS NULL OR date >= ${from}::date)
+        AND (${to}::date IS NULL OR date <= ${to}::date)
+        AND (${paymentStatus}::text IS NULL OR COALESCE(payment_status, 'unpaid') = ${paymentStatus})
+        AND (${docType}::text IS NULL OR COALESCE(type, 'invoice') = ${docType})
+      ORDER BY
+        date DESC,
+        CASE
+          WHEN invoice_number ~ '^INV-[0-9]+$'
+          THEN substring(invoice_number from '^INV-([0-9]+)$')::bigint
+          ELSE 0
+        END DESC,
+        created_at DESC
+      LIMIT ${safeLimit}
+    `;
+
+    return jsonNoStore(data);
   } catch (error) {
-    console.error('API Error:', error);
-    return Response.json({ error: 'Internal Server Error' }, { status: 500 });
+    console.error('GET /api/invoices error:', error);
+    return jsonNoStore({ error: getErrorMessage(error) }, 500);
   }
 }
 
 export async function POST(request: NextRequest) {
   try {
-    const { data: session } = await auth.getSession();
-    if (!session) return Response.json({ error: 'Unauthorized' }, { status: 401 });
-    const user = await getOrCreateUser(session.user.id, session.user.email, session.user.name);
+    const authResult = await requireAuthUser();
+    if (authResult.errorResponse) return authResult.errorResponse;
+    const { user } = authResult;
 
-    const body = await request.json();
+    const body = (await request.json()) as InvoiceMutationPayload;
+    const prepResult = await prepareInvoiceMutation(user.id, body);
+    if (prepResult.errorResponse) return prepResult.errorResponse;
+    const p = prepResult.prepared;
 
-    // --- Basic validation ---
-    if (!body.customer_name || typeof body.customer_name !== 'string' || !body.customer_name.trim()) {
-      return Response.json({ error: 'Customer name is required' }, { status: 400 });
-    }
-    if (body.customer_name.length > 200) {
-      return Response.json({ error: 'Customer name too long (max 200 chars)' }, { status: 400 });
-    }
-    if (!Array.isArray(body.items) || body.items.length === 0) {
-      return Response.json({ error: 'At least one item is required' }, { status: 400 });
-    }
-    if (body.items.length > 100) {
-      return Response.json({ error: 'Too many items (max 100 per invoice)' }, { status: 400 });
-    }
-    const validItems = body.items.filter((i: any) => i.item_name && String(i.item_name).trim());
-    if (validItems.length === 0) {
-      return Response.json({ error: 'At least one item with a name is required' }, { status: 400 });
+    const requestedNumber =
+      typeof body.invoice_number === 'string' ? body.invoice_number.trim() : '';
+    if (requestedNumber.length > 64) {
+      return jsonNoStore({ error: 'Invoice number too long (max 64 chars)' }, 400);
     }
 
-    const taxInclusive = !!body.tax_inclusive;
-    const discountAmt = Math.max(0, Number(body.discount_amount) || 0);
-    const discountPct = Math.max(0, Number(body.discount) || 0);
-
-    // SERVER-SIDE recalculation — never trust client totals
-    const {
-      cleanItems, subtotal, effectiveDiscAmt, afterDisc,
-      taxableAmount, cgstTotal, sgstTotal, igstTotal, grandTotal, totalQty
-    } = recalculateInvoiceTotals(validItems, taxInclusive, discountAmt, discountPct);
-
-    const invoiceNumber = body.invoice_number?.trim() || 'INV-001';
-    const invoiceDate = body.date || new Date().toISOString().split('T')[0];
-    const amountWords = numberToWords(Math.round(grandTotal));
-
-    // Handle credit note type
+    const useAutoNumber = body.auto_number === true || requestedNumber.length === 0;
     const docType = body.type === 'credit_note' ? 'credit_note' : 'invoice';
-    const refInvoiceId = body.reference_invoice_id || null;
 
-    // 1. Insert Invoice
-    const invs = await sql`
-      INSERT INTO invoices (
-        user_id, invoice_number, date, customer_name, customer_address,
-        customer_phone, customer_gstin, tax_inclusive, discount,
-        subtotal, discount_amount, after_discount, taxable_amount,
-        cgst, sgst, igst, grand_total, total_quantity, total_items,
-        amount_words, category_id, type, reference_invoice_id, payment_status
-      ) VALUES (
-        ${user.id}, ${invoiceNumber}, ${invoiceDate},
-        ${body.customer_name.trim()}, ${body.customer_address || null},
-        ${body.customer_phone || null}, ${body.customer_gstin || null},
-        ${taxInclusive}, ${discountPct},
-        ${subtotal}, ${effectiveDiscAmt}, ${afterDisc}, ${taxableAmount},
-        ${cgstTotal}, ${sgstTotal}, ${igstTotal}, ${grandTotal},
-        ${totalQty}, ${cleanItems.length},
-        ${amountWords}, ${body.category_id || null},
-        ${docType}, ${refInvoiceId}, 'unpaid'
-      ) RETURNING *
-    `;
-
-    const invId = invs[0].id;
-
-    // 2. Insert Items (bulk)
-    if (cleanItems.length > 0) {
-      await sql`
-        INSERT INTO invoice_items (
-          invoice_id, item_name, hsn, quantity, unit, rate,
-          free_qty, free_unit, discount, base_amount,
-          cgst, sgst, total, mrp, discount_amount
-        )
-        SELECT
-          ${invId}, item_name, hsn, quantity, unit, rate,
-          free_qty, free_unit, discount, base_amount,
-          cgst, sgst, total, mrp, discount_amount
-        FROM jsonb_to_recordset(${JSON.stringify(cleanItems)}::jsonb) AS x(
-          item_name text, hsn text, quantity numeric, unit text, rate numeric,
-          free_qty numeric, free_unit text, discount numeric, base_amount numeric,
-          cgst numeric, sgst numeric, total numeric, mrp numeric, discount_amount numeric
-        )
+    // Validate optional business ownership or attach default business
+    let businessId: string | null = null;
+    if (
+      body.business_id !== undefined &&
+      body.business_id !== null &&
+      String(body.business_id).trim() !== ''
+    ) {
+      const bizCheck = await sql`
+        SELECT id FROM businesses
+        WHERE id::text = ${String(body.business_id)} AND user_id = ${user.id}
+        LIMIT 1
       `;
-    }
-
-    // 3. Upsert Customer
-    if (body.customer_name?.trim()) {
-      await sql`
-        INSERT INTO customers (user_id, name, address, phone, gstin)
-        VALUES (${user.id}, ${body.customer_name.trim()}, ${body.customer_address || null}, ${body.customer_phone || null}, ${body.customer_gstin || null})
-        ON CONFLICT (user_id, name)
-        DO UPDATE SET
-          address = EXCLUDED.address,
-          phone = EXCLUDED.phone,
-          gstin = EXCLUDED.gstin,
-          updated_at = NOW()
+      if (bizCheck.length === 0) {
+        return jsonNoStore({ error: 'Invalid business selected' }, 400);
+      }
+      businessId = String(bizCheck[0].id);
+    } else {
+      const defaultBiz = await sql`
+        SELECT id FROM businesses
+        WHERE user_id = ${user.id}
+        ORDER BY is_default DESC, created_at ASC
+        LIMIT 1
       `;
+      if (defaultBiz.length > 0) {
+        businessId = String(defaultBiz[0].id);
+      }
     }
 
-    return Response.json(invs[0]);
-  } catch (error: any) {
-    console.error('API Error:', error);
-    if (error.code === '23505') {
-      return Response.json({ error: 'Invoice number already exists' }, { status: 409 });
+    // Validate optional credit note reference invoice ownership
+    let refInvoiceId: string | null = null;
+    if (body.reference_invoice_id && String(body.reference_invoice_id).trim() !== '') {
+      const refCheck = await sql`
+        SELECT id FROM invoices
+        WHERE id = ${String(body.reference_invoice_id)}
+          AND user_id = ${user.id}
+          AND COALESCE(is_deleted, false) = false
+        LIMIT 1
+      `;
+      if (refCheck.length === 0) {
+        return jsonNoStore({ error: 'Referenced invoice not found' }, 400);
+      }
+      refInvoiceId = String(refCheck[0].id);
     }
-    return Response.json({ error: 'Internal Server Error' }, { status: 500 });
+
+    const invoiceId = randomUUID();
+    let createdInvoice: Record<string, unknown> | undefined;
+
+    if (useAutoNumber) {
+      const txResults = await sql.transaction((txn) => [
+        txn`SELECT pg_advisory_xact_lock(hashtext(${user.id}))`,
+        txn`
+          INSERT INTO user_invoice_sequences (user_id, last_sequence, updated_at)
+          VALUES (
+            ${user.id},
+            COALESCE((
+              SELECT MAX(substring(invoice_number from '^INV-([0-9]+)$')::int)
+              FROM invoices
+              WHERE user_id = ${user.id} AND invoice_number ~ '^INV-[0-9]+$'
+            ), 0) + 1,
+            NOW()
+          )
+          ON CONFLICT (user_id) DO UPDATE SET
+            last_sequence = GREATEST(
+              user_invoice_sequences.last_sequence,
+              COALESCE((
+                SELECT MAX(substring(invoice_number from '^INV-([0-9]+)$')::int)
+                FROM invoices
+                WHERE user_id = ${user.id} AND invoice_number ~ '^INV-[0-9]+$'
+              ), 0)
+            ) + 1,
+            updated_at = NOW()
+          RETURNING last_sequence
+        `,
+        txn`
+          INSERT INTO invoices (
+            id, user_id, business_id, category_id, invoice_number, date,
+            customer_name, customer_address, customer_phone, customer_gstin,
+            tax_inclusive, discount, subtotal, discount_amount, after_discount,
+            taxable_amount, cgst, sgst, igst, grand_total, total_quantity,
+            total_items, amount_words, type, reference_invoice_id, payment_status
+          )
+          SELECT
+            ${invoiceId}::uuid, ${user.id}, ${businessId}, ${p.categoryId},
+            'INV-' || LPAD(seq.last_sequence::text, 3, '0'),
+            ${p.invoiceDate}::date,
+            ${p.customerName}, ${p.customerAddress}, ${p.customerPhone}, ${p.customerGstin},
+            ${p.taxInclusive}, ${p.discountPct}, ${p.subtotal}, ${p.effectiveDiscAmt}, ${p.afterDisc},
+            ${p.taxableAmount}, ${p.cgstTotal}, ${p.sgstTotal}, ${p.igstTotal}, ${p.grandTotal}, ${p.totalQty},
+            ${p.itemsCount}, ${p.amountWords}, ${docType}, ${refInvoiceId}::uuid, 'unpaid'
+          FROM user_invoice_sequences seq
+          WHERE seq.user_id = ${user.id}
+          RETURNING *, date::text AS date, payment_date::text AS payment_date
+        `,
+        buildInsertItemsQuery(txn, invoiceId, p.itemsJson),
+        buildUpsertCustomerQuery(txn, user.id, p),
+      ]);
+      createdInvoice = txResults[2]?.[0] as Record<string, unknown> | undefined;
+    } else {
+      const customSeq = parseInvoiceSequenceNumber(requestedNumber);
+      const txResults = await sql.transaction((txn) => {
+        const queries = [
+          txn`SELECT pg_advisory_xact_lock(hashtext(${user.id}))`,
+          txn`
+            INSERT INTO invoices (
+              id, user_id, business_id, category_id, invoice_number, date,
+              customer_name, customer_address, customer_phone, customer_gstin,
+              tax_inclusive, discount, subtotal, discount_amount, after_discount,
+              taxable_amount, cgst, sgst, igst, grand_total, total_quantity,
+              total_items, amount_words, type, reference_invoice_id, payment_status
+            ) VALUES (
+              ${invoiceId}::uuid, ${user.id}, ${businessId}, ${p.categoryId},
+              ${requestedNumber},
+              ${p.invoiceDate}::date,
+              ${p.customerName}, ${p.customerAddress}, ${p.customerPhone}, ${p.customerGstin},
+              ${p.taxInclusive}, ${p.discountPct}, ${p.subtotal}, ${p.effectiveDiscAmt}, ${p.afterDisc},
+              ${p.taxableAmount}, ${p.cgstTotal}, ${p.sgstTotal}, ${p.igstTotal}, ${p.grandTotal}, ${p.totalQty},
+              ${p.itemsCount}, ${p.amountWords}, ${docType}, ${refInvoiceId}::uuid, 'unpaid'
+            )
+            RETURNING *, date::text AS date, payment_date::text AS payment_date
+          `,
+          buildInsertItemsQuery(txn, invoiceId, p.itemsJson),
+          buildUpsertCustomerQuery(txn, user.id, p),
+        ];
+        if (customSeq !== null && customSeq > 0) {
+          queries.push(buildSyncSequenceQuery(txn, user.id, customSeq));
+        }
+        return queries;
+      });
+      createdInvoice = txResults[1]?.[0] as Record<string, unknown> | undefined;
+    }
+
+    if (!createdInvoice) {
+      return jsonNoStore({ error: 'Failed to create invoice' }, 500);
+    }
+
+    return jsonNoStore(createdInvoice);
+  } catch (error) {
+    console.error('POST /api/invoices error:', error);
+    if (getPgErrorCode(error) === '23505') {
+      return jsonNoStore(
+        { error: 'Invoice number already exists. Please use a unique number.' },
+        409
+      );
+    }
+    return jsonNoStore({ error: getErrorMessage(error) }, 500);
   }
 }

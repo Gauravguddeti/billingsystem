@@ -1,4 +1,14 @@
 import { NextRequest } from 'next/server';
+import { getErrorMessage, jsonNoStore, requireAuthUser } from '@/lib/api-auth';
+
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+const ALLOWED_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+]);
 
 const WHATSAPP_PROMPT = `This is a WhatsApp chat screenshot containing one or more shop orders.
 Each order block has: a shop photo (ignore it), then text with Date, Outlet Name, Area, Order items, and Value.
@@ -29,22 +39,31 @@ Return ONLY raw valid JSON, absolutely no markdown, no backticks, no explanation
 
 export async function POST(request: NextRequest) {
   try {
-    // Parse formdata
+    const authResult = await requireAuthUser();
+    if (authResult.errorResponse) return authResult.errorResponse;
+
     const formData = await request.formData();
     const file = formData.get('image') as File | null;
 
     if (!file) {
-      return Response.json({ error: 'No image provided' }, { status: 400 });
+      return jsonNoStore({ error: 'No image provided' }, 400);
     }
 
-    if (!file.type.startsWith('image/')) {
-      return Response.json({ error: 'Only images supported. Please screenshot your PDF.' }, { status: 400 });
+    if (!file.type.startsWith('image/') || !ALLOWED_MIME_TYPES.has(file.type.toLowerCase())) {
+      return jsonNoStore(
+        { error: 'Only PNG, JPEG, WebP, or GIF images are supported. Please screenshot your PDF.' },
+        400
+      );
+    }
+
+    if (file.size <= 0 || file.size > MAX_IMAGE_BYTES) {
+      return jsonNoStore({ error: 'Image size must be between 1 byte and 10 MB' }, 400);
     }
 
     const groqKey = process.env.GROQ_API_KEY;
     if (!groqKey) {
       console.error('GROQ_API_KEY not set in environment');
-      return Response.json({ error: 'AI service not configured (missing GROQ_API_KEY)' }, { status: 500 });
+      return jsonNoStore({ error: 'AI service not configured (missing GROQ_API_KEY)' }, 500);
     }
 
     const bytes = await file.arrayBuffer();
@@ -53,51 +72,57 @@ export async function POST(request: NextRequest) {
     const groqResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${groqKey}`,
-        'Content-Type': 'application/json'
+        Authorization: `Bearer ${groqKey}`,
+        'Content-Type': 'application/json',
       },
       body: JSON.stringify({
         model: 'meta-llama/llama-4-scout-17b-16e-instruct',
         temperature: 0,
         max_tokens: 2000,
-        messages: [{
-          role: 'user',
-          content: [
-            { type: 'text', text: WHATSAPP_PROMPT },
-            { type: 'image_url', image_url: { url: `data:${file.type};base64,${base64}` } }
-          ]
-        }]
-      })
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: WHATSAPP_PROMPT },
+              { type: 'image_url', image_url: { url: `data:${file.type};base64,${base64}` } },
+            ],
+          },
+        ],
+      }),
     });
 
     if (!groqResponse.ok) {
       let errMsg = `Groq API returned ${groqResponse.status}`;
       try {
-        const err = await groqResponse.json();
+        const err = (await groqResponse.json()) as { error?: { message?: string } };
         errMsg = err?.error?.message || errMsg;
         console.error('Groq API error:', err);
-      } catch {}
-      return Response.json({ error: errMsg }, { status: 502 });
+      } catch {
+        // Ignore non-JSON error body
+      }
+      return jsonNoStore({ error: errMsg }, 502);
     }
 
-    const groqData = await groqResponse.json();
+    const groqData = (await groqResponse.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
     const rawText: string = groqData.choices?.[0]?.message?.content ?? '';
-
-    // Strip any accidental markdown fences
     const cleaned = rawText.replace(/```json\s*/gi, '').replace(/```/g, '').trim();
 
-    let parsed: any;
+    let parsed: unknown;
     try {
       parsed = JSON.parse(cleaned);
-    } catch (e) {
+    } catch {
       console.error('JSON parse failed. Raw Groq output:', cleaned);
-      return Response.json({ error: 'AI returned unreadable response. Try a clearer screenshot.', raw: cleaned }, { status: 422 });
+      return jsonNoStore(
+        { error: 'AI returned unreadable response. Try a clearer screenshot.', raw: cleaned },
+        422
+      );
     }
 
-    return Response.json(parsed);
-
-  } catch (error: any) {
-    console.error('Extract order error:', error);
-    return Response.json({ error: error?.message || 'Internal server error' }, { status: 500 });
+    return jsonNoStore(parsed);
+  } catch (error) {
+    console.error('POST /api/extract-order error:', error);
+    return jsonNoStore({ error: getErrorMessage(error) }, 500);
   }
 }

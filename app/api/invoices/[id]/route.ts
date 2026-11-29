@@ -1,213 +1,239 @@
-import { auth } from '@/lib/auth/server';
-import { sql, getOrCreateUser } from '@/lib/db';
 import { NextRequest } from 'next/server';
-import { numberToWords } from '@/lib/invoice-utils';
+import { sql } from '@/lib/db';
+import {
+  getErrorMessage,
+  getPgErrorCode,
+  jsonNoStore,
+  requireAuthUser,
+} from '@/lib/api-auth';
+import {
+  buildInsertItemsQuery,
+  buildSyncSequenceQuery,
+  buildUpsertCustomerQuery,
+  InvoiceMutationPayload,
+  prepareInvoiceMutation,
+} from '@/lib/invoice-server';
+import { parseInvoiceSequenceNumber } from '@/lib/invoice-utils';
 
-function recalculateInvoiceTotals(items: any[], taxInclusive: boolean, discountAmt: number, discountPct: number) {
-  let subtotal = 0;
-  let totalQty = 0;
-
-  const cleanItems = items.map((item: any) => {
-    const qty = Math.max(0, Number(item.quantity) || 0);
-    const rate = Math.max(0, Number(item.rate) || 0);
-    const itemDiscPct = Math.max(0, Math.min(100, Number(item.discount) || 0));
-    const itemDiscAmt = Math.max(0, Number(item.discount_amount) || 0);
-
-    let sellingRate: number;
-    if (itemDiscAmt > 0) {
-      sellingRate = Math.max(0, rate - itemDiscAmt);
-    } else {
-      sellingRate = rate - (rate * itemDiscPct / 100);
-    }
-    const afterItemDisc = sellingRate * qty;
-    const base = taxInclusive ? afterItemDisc * (100 / 105) : afterItemDisc;
-
-    if (item.item_name) {
-      subtotal += base;
-      totalQty += qty;
-    }
-
-    return {
-      item_name: String(item.item_name || '').trim(),
-      hsn: String(item.hsn || '33074100').trim(),
-      quantity: qty,
-      unit: String(item.unit || 'Pcs'),
-      rate,
-      free_qty: Math.max(0, Number(item.free_qty) || 0),
-      free_unit: String(item.free_unit || 'Pcs'),
-      discount: itemDiscPct,
-      discount_amount: itemDiscAmt,
-      base_amount: base,
-      cgst: 0,
-      sgst: 0,
-      total: afterItemDisc,
-      mrp: Math.max(0, Number(item.mrp) || 0),
-    };
-  });
-
-  const effectiveDiscAmt = discountAmt > 0 ? discountAmt : (subtotal * discountPct / 100);
-  const afterDisc = Math.max(0, subtotal - effectiveDiscAmt);
-  const taxableAmount = afterDisc;
-
-  let cgstTotal = 0, sgstTotal = 0, igstTotal = 0, grandTotal = 0;
-  if (taxInclusive) {
-    cgstTotal = afterDisc * 0.025;
-    sgstTotal = afterDisc * 0.025;
-    grandTotal = afterDisc + cgstTotal + sgstTotal;
-  } else {
-    grandTotal = afterDisc;
-  }
-
-  return { cleanItems, subtotal, effectiveDiscAmt, afterDisc, taxableAmount, cgstTotal, sgstTotal, igstTotal, grandTotal, totalQty };
-}
-
-export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function GET(
+  _request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
   try {
-    const { data: session } = await auth.getSession();
-    if (!session) return Response.json({ error: 'Unauthorized' }, { status: 401 });
-    const user = await getOrCreateUser(session.user.id, session.user.email, session.user.name);
+    const authResult = await requireAuthUser();
+    if (authResult.errorResponse) return authResult.errorResponse;
+    const { user } = authResult;
     const { id } = await params;
 
     const invoices = await sql`
-      SELECT * FROM invoices
+      SELECT
+        *,
+        date::text AS date,
+        payment_date::text AS payment_date
+      FROM invoices
       WHERE id = ${id} AND user_id = ${user.id}
-      AND COALESCE(is_deleted, false) = false
+        AND COALESCE(is_deleted, false) = false
     `;
-    if (invoices.length === 0) return Response.json({ error: 'Not found' }, { status: 404 });
-    const items = await sql`SELECT * FROM invoice_items WHERE invoice_id = ${id}`;
-    return Response.json({ ...invoices[0], items });
+    if (invoices.length === 0) {
+      return jsonNoStore({ error: 'Invoice not found' }, 404);
+    }
+
+    const items = await sql`
+      SELECT *
+      FROM invoice_items
+      WHERE invoice_id = ${id}
+      ORDER BY COALESCE(sort_order, 0) ASC, created_at ASC, id ASC
+    `;
+
+    return jsonNoStore({ ...invoices[0], items });
   } catch (error) {
-    console.error('API Error:', error);
-    return Response.json({ error: 'Internal Server Error' }, { status: 500 });
+    console.error('GET /api/invoices/[id] error:', error);
+    return jsonNoStore({ error: getErrorMessage(error) }, 500);
   }
 }
 
-export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+interface UpdateInvoiceBody extends InvoiceMutationPayload {
+  _action?: 'mark_paid' | 'set_payment_status';
+  payment_status?: string;
+  amount_paid?: number | string;
+  payment_notes?: string;
+}
+
+export async function PUT(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
   try {
-    const { data: session } = await auth.getSession();
-    if (!session) return Response.json({ error: 'Unauthorized' }, { status: 401 });
-    const user = await getOrCreateUser(session.user.id, session.user.email, session.user.name);
+    const authResult = await requireAuthUser();
+    if (authResult.errorResponse) return authResult.errorResponse;
+    const { user } = authResult;
     const { id } = await params;
 
-    const existing = await sql`SELECT id FROM invoices WHERE id = ${id} AND user_id = ${user.id}`;
-    if (existing.length === 0) return Response.json({ error: 'Not found or unauthorized' }, { status: 404 });
+    const existing = await sql`
+      SELECT id, grand_total, invoice_number, type
+      FROM invoices
+      WHERE id = ${id} AND user_id = ${user.id}
+        AND COALESCE(is_deleted, false) = false
+    `;
+    if (existing.length === 0) {
+      return jsonNoStore({ error: 'Not found or unauthorized' }, 404);
+    }
 
-    const body = await request.json();
+    const body = (await request.json()) as UpdateInvoiceBody;
 
-    // Handle special PATCH-style operations passed as PUT
-    // mark as paid
+    // Action 1: Mark invoice as fully paid
     if (body._action === 'mark_paid') {
+      const totalAmt = Number(existing[0].grand_total) || 0;
       const updated = await sql`
         UPDATE invoices SET
           payment_status = 'paid',
           paid_at = NOW(),
+          amount_paid = ${totalAmt},
+          payment_date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date,
           updated_at = NOW()
         WHERE id = ${id} AND user_id = ${user.id}
-        RETURNING *
+          AND COALESCE(is_deleted, false) = false
+        RETURNING *, date::text AS date, payment_date::text AS payment_date
       `;
-      return Response.json(updated[0]);
+      return jsonNoStore(updated[0]);
     }
 
-    // update payment status
+    // Action 2: Set explicit payment status (unpaid / partial / paid)
     if (body._action === 'set_payment_status') {
-      const status = ['unpaid','paid','partial'].includes(body.payment_status) ? body.payment_status : 'unpaid';
+      const status = ['unpaid', 'paid', 'partial'].includes(body.payment_status || '')
+        ? body.payment_status!
+        : 'unpaid';
+      const totalAmt = Number(existing[0].grand_total) || 0;
+      const amountPaid =
+        status === 'paid'
+          ? totalAmt
+          : status === 'partial'
+            ? Math.max(0, Math.min(totalAmt, Number(body.amount_paid) || 0))
+            : 0;
+      const notes = body.payment_notes !== undefined ? body.payment_notes : null;
+
       const updated = await sql`
         UPDATE invoices SET
           payment_status = ${status},
-          paid_at = ${status === 'paid' ? sql`NOW()` : sql`NULL`},
+          paid_at = CASE WHEN ${status} = 'paid' THEN NOW() ELSE NULL END,
+          amount_paid = ${amountPaid},
+          payment_date = CASE WHEN ${status} = 'unpaid' THEN NULL ELSE (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date END,
+          payment_notes = COALESCE(${notes}, payment_notes),
           updated_at = NOW()
         WHERE id = ${id} AND user_id = ${user.id}
-        RETURNING *
+          AND COALESCE(is_deleted, false) = false
+        RETURNING *, date::text AS date, payment_date::text AS payment_date
       `;
-      return Response.json(updated[0]);
+      return jsonNoStore(updated[0]);
     }
 
-    // Full update
-    if (!body.customer_name?.trim()) {
-      return Response.json({ error: 'Customer name is required' }, { status: 400 });
-    }
-    const validItems = (body.items || []).filter((i: any) => i.item_name && String(i.item_name).trim());
-    const taxInclusive = !!body.tax_inclusive;
-    const discountAmt = Math.max(0, Number(body.discount_amount) || 0);
-    const discountPct = Math.max(0, Number(body.discount) || 0);
+    // Full invoice update
+    const prepResult = await prepareInvoiceMutation(user.id, body);
+    if (prepResult.errorResponse) return prepResult.errorResponse;
+    const p = prepResult.prepared;
 
-    const { cleanItems, subtotal, effectiveDiscAmt, afterDisc, taxableAmount, cgstTotal, sgstTotal, igstTotal, grandTotal, totalQty } =
-      recalculateInvoiceTotals(validItems, taxInclusive, discountAmt, discountPct);
-
-    const amountWords = numberToWords(Math.round(grandTotal));
-
-    const invs = await sql`
-      UPDATE invoices SET
-        invoice_number = ${body.invoice_number || 'INV-001'},
-        date = ${body.date},
-        customer_name = ${body.customer_name.trim()},
-        customer_address = ${body.customer_address || null},
-        customer_phone = ${body.customer_phone || null},
-        customer_gstin = ${body.customer_gstin || null},
-        tax_inclusive = ${taxInclusive},
-        discount = ${discountPct},
-        subtotal = ${subtotal},
-        discount_amount = ${effectiveDiscAmt},
-        after_discount = ${afterDisc},
-        taxable_amount = ${taxableAmount},
-        cgst = ${cgstTotal},
-        sgst = ${sgstTotal},
-        igst = ${igstTotal},
-        grand_total = ${grandTotal},
-        total_quantity = ${totalQty},
-        total_items = ${cleanItems.length},
-        amount_words = ${amountWords},
-        category_id = ${body.category_id || null},
-        updated_at = NOW()
-      WHERE id = ${id} AND user_id = ${user.id}
-      RETURNING *
-    `;
-
-    await sql`DELETE FROM invoice_items WHERE invoice_id = ${id}`;
-
-    if (cleanItems.length > 0) {
-      await sql`
-        INSERT INTO invoice_items (
-          invoice_id, item_name, hsn, quantity, unit, rate,
-          free_qty, free_unit, discount, base_amount,
-          cgst, sgst, total, mrp, discount_amount
-        )
-        SELECT
-          ${id}, item_name, hsn, quantity, unit, rate,
-          free_qty, free_unit, discount, base_amount,
-          cgst, sgst, total, mrp, discount_amount
-        FROM jsonb_to_recordset(${JSON.stringify(cleanItems)}::jsonb) AS x(
-          item_name text, hsn text, quantity numeric, unit text, rate numeric,
-          free_qty numeric, free_unit text, discount numeric, base_amount numeric,
-          cgst numeric, sgst numeric, total numeric, mrp numeric, discount_amount numeric
-        )
-      `;
+    const invoiceNumber =
+      typeof body.invoice_number === 'string' && body.invoice_number.trim()
+        ? body.invoice_number.trim()
+        : String(existing[0].invoice_number);
+    if (invoiceNumber.length > 64) {
+      return jsonNoStore({ error: 'Invoice number too long (max 64 chars)' }, 400);
     }
 
-    return Response.json(invs[0]);
+    const docType =
+      body.type === 'credit_note'
+        ? 'credit_note'
+        : body.type === 'invoice'
+          ? 'invoice'
+          : String(existing[0].type || 'invoice');
+
+    const editedSeq = parseInvoiceSequenceNumber(invoiceNumber);
+
+    const txResults = await sql.transaction((txn) => {
+      const queries = [
+        txn`SELECT pg_advisory_xact_lock(hashtext(${user.id}))`,
+        txn`
+          UPDATE invoices SET
+            invoice_number = ${invoiceNumber},
+            date = ${p.invoiceDate}::date,
+            customer_name = ${p.customerName},
+            customer_address = ${p.customerAddress},
+            customer_phone = ${p.customerPhone},
+            customer_gstin = ${p.customerGstin},
+            tax_inclusive = ${p.taxInclusive},
+            discount = ${p.discountPct},
+            subtotal = ${p.subtotal},
+            discount_amount = ${p.effectiveDiscAmt},
+            after_discount = ${p.afterDisc},
+            taxable_amount = ${p.taxableAmount},
+            cgst = ${p.cgstTotal},
+            sgst = ${p.sgstTotal},
+            igst = ${p.igstTotal},
+            grand_total = ${p.grandTotal},
+            total_quantity = ${p.totalQty},
+            total_items = ${p.itemsCount},
+            amount_words = ${p.amountWords},
+            category_id = ${p.categoryId},
+            type = ${docType},
+            updated_at = NOW()
+          WHERE id = ${id} AND user_id = ${user.id}
+            AND COALESCE(is_deleted, false) = false
+          RETURNING *, date::text AS date, payment_date::text AS payment_date
+        `,
+        txn`DELETE FROM invoice_items WHERE invoice_id = ${id}::uuid`,
+        buildInsertItemsQuery(txn, id, p.itemsJson),
+        buildUpsertCustomerQuery(txn, user.id, p),
+      ];
+
+      if (editedSeq !== null && editedSeq > 0) {
+        queries.push(buildSyncSequenceQuery(txn, user.id, editedSeq));
+      }
+
+      return queries;
+    });
+
+    const updatedInvoice = txResults[1]?.[0];
+    if (!updatedInvoice) {
+      return jsonNoStore({ error: 'Not found or unauthorized' }, 404);
+    }
+
+    return jsonNoStore(updatedInvoice);
   } catch (error) {
-    console.error('API Error:', error);
-    return Response.json({ error: 'Internal Server Error' }, { status: 500 });
+    console.error('PUT /api/invoices/[id] error:', error);
+    if (getPgErrorCode(error) === '23505') {
+      return jsonNoStore(
+        { error: 'Invoice number already exists. Please use a unique number.' },
+        409
+      );
+    }
+    return jsonNoStore({ error: getErrorMessage(error) }, 500);
   }
 }
 
-export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+export async function DELETE(
+  _request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
   try {
-    const { data: session } = await auth.getSession();
-    if (!session) return Response.json({ error: 'Unauthorized' }, { status: 401 });
-    const user = await getOrCreateUser(session.user.id, session.user.email, session.user.name);
+    const authResult = await requireAuthUser();
+    if (authResult.errorResponse) return authResult.errorResponse;
+    const { user } = authResult;
     const { id } = await params;
 
-    // Soft delete — never physically remove invoices (GST compliance)
+    // Soft delete — preserve historical invoice numbers & GST compliance
     const deleted = await sql`
-      UPDATE invoices SET is_deleted = true, updated_at = NOW()
+      UPDATE invoices
+      SET is_deleted = true, updated_at = NOW()
       WHERE id = ${id} AND user_id = ${user.id}
+        AND COALESCE(is_deleted, false) = false
       RETURNING id
     `;
-    if (deleted.length === 0) return Response.json({ error: 'Not found or unauthorized' }, { status: 404 });
-    return Response.json({ success: true, deletedId: id });
+    if (deleted.length === 0) {
+      return jsonNoStore({ error: 'Not found or unauthorized' }, 404);
+    }
+    return jsonNoStore({ success: true, deletedId: id });
   } catch (error) {
-    console.error('API Error:', error);
-    return Response.json({ error: 'Internal Server Error' }, { status: 500 });
+    console.error('DELETE /api/invoices/[id] error:', error);
+    return jsonNoStore({ error: getErrorMessage(error) }, 500);
   }
 }

@@ -5,80 +5,108 @@ if (!process.env.DATABASE_URL) {
 }
 
 const dbUrl = process.env.DATABASE_URL || '';
-export const sql = dbUrl.startsWith('postgres') ? neon(dbUrl) : ((() => { throw new Error('Invalid DATABASE_URL'); }) as any);
+if (!dbUrl.startsWith('postgres')) {
+  throw new Error('Invalid DATABASE_URL');
+}
+
+export const sql = neon(dbUrl);
+
+export interface UserProfileRecord {
+  id: string;
+  email: string | null;
+  neon_auth_id: string | null;
+  created_at?: string;
+}
 
 // ─── User session cache ────────────────────────────────────────────────────────
-// Avoids 1–2 DB round-trips on every API request.
+// Avoids 1-2 DB round-trips on every API request.
 // TTL of 5 minutes balances freshness vs. performance.
-// In serverless environments (Vercel), this persists for the lifetime of the
-// function instance (typically minutes), giving meaningful cache hits.
-const USER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
-const userCache = new Map<string, { user: any; expiresAt: number }>();
+const USER_CACHE_TTL_MS = 5 * 60 * 1000;
+const userCache = new Map<string, { user: UserProfileRecord; expiresAt: number }>();
 
-function getCachedUser(neonUserId: string) {
+function getCachedUser(neonUserId: string): UserProfileRecord | null {
   const entry = userCache.get(neonUserId);
   if (entry && entry.expiresAt > Date.now()) return entry.user;
   userCache.delete(neonUserId);
   return null;
 }
 
-function setCachedUser(neonUserId: string, user: any) {
-  // Evict old entries if cache grows too large (safety net)
+function setCachedUser(neonUserId: string, user: UserProfileRecord): void {
   if (userCache.size > 500) userCache.clear();
   userCache.set(neonUserId, { user, expiresAt: Date.now() + USER_CACHE_TTL_MS });
 }
 
 /**
- * Ensures a user exists in our DB, mapping their Neon Auth ID.
+ * Ensures a user exists in user_profiles, mapping their Neon Auth ID.
  * Uses a per-process in-memory cache to avoid DB hits on every API call.
  */
-export async function getOrCreateUser(neonUserId: string, email: string, name?: string) {
-  // Fast path: return from cache without any DB call
+export async function getOrCreateUser(
+  neonUserId: string,
+  email: string,
+  _name?: string
+): Promise<UserProfileRecord> {
+  void _name;
   const cached = getCachedUser(neonUserId);
   if (cached) return cached;
 
   // 1. Try find by neon_auth_id
-  let rows = await sql`SELECT * FROM user_profiles WHERE neon_auth_id = ${neonUserId}`;
-  if (rows.length > 0) {
-    setCachedUser(neonUserId, rows[0]);
-    return rows[0];
+  const byNeon = (await sql`
+    SELECT id, email, neon_auth_id, created_at
+    FROM user_profiles
+    WHERE neon_auth_id = ${neonUserId}
+    LIMIT 1
+  `) as UserProfileRecord[];
+
+  if (byNeon.length > 0) {
+    setCachedUser(neonUserId, byNeon[0]);
+    return byNeon[0];
   }
 
-  // 2. Try find by email (existing user migrated before neon_auth_id was tracked)
-  rows = await sql`SELECT * FROM user_profiles WHERE email = ${email}`;
-  if (rows.length > 0) {
-    // Link Neon ID to existing account — preserves all their data
-    await sql`UPDATE user_profiles SET neon_auth_id = ${neonUserId} WHERE email = ${email}`;
-    setCachedUser(neonUserId, rows[0]);
-    return rows[0];
+  // 2. Link existing profile matched by email (case-insensitive) and cache the updated row
+  if (email) {
+    const linked = (await sql`
+      UPDATE user_profiles
+      SET neon_auth_id = ${neonUserId}
+      WHERE id = (
+        SELECT id FROM user_profiles
+        WHERE LOWER(email) = LOWER(${email})
+        LIMIT 1
+      )
+      RETURNING id, email, neon_auth_id, created_at
+    `) as UserProfileRecord[];
+
+    if (linked.length > 0) {
+      setCachedUser(neonUserId, linked[0]);
+      return linked[0];
+    }
   }
 
-  // 3. Brand new user — use the Neon Auth user UUID directly as the profile ID
+  // 3. Brand new user — use the Neon Auth user UUID directly as profile ID
   try {
-    const newRows = await sql`
+    const inserted = (await sql`
       INSERT INTO user_profiles (id, email, neon_auth_id, created_at)
       VALUES (${neonUserId}::uuid, ${email}, ${neonUserId}, NOW())
       ON CONFLICT (id) DO UPDATE SET neon_auth_id = EXCLUDED.neon_auth_id
-      RETURNING *
-    `;
-    setCachedUser(neonUserId, newRows[0]);
-    return newRows[0];
-  } catch (insertErr: any) {
-    // Fallback: generate a fresh UUID if the Neon user ID can't be used as PK
-    const newRows = await sql`
+      RETURNING id, email, neon_auth_id, created_at
+    `) as UserProfileRecord[];
+    setCachedUser(neonUserId, inserted[0]);
+    return inserted[0];
+  } catch {
+    // Fallback if Neon Auth ID cannot be inserted directly as PK
+    const fallback = (await sql`
       INSERT INTO user_profiles (id, email, neon_auth_id, created_at)
       VALUES (gen_random_uuid(), ${email}, ${neonUserId}, NOW())
       ON CONFLICT (neon_auth_id) DO UPDATE SET email = EXCLUDED.email
-      RETURNING *
-    `;
-    setCachedUser(neonUserId, newRows[0]);
-    return newRows[0];
+      RETURNING id, email, neon_auth_id, created_at
+    `) as UserProfileRecord[];
+    setCachedUser(neonUserId, fallback[0]);
+    return fallback[0];
   }
 }
 
 /**
  * Invalidate a user's cache entry (call after profile updates).
  */
-export function invalidateUserCache(neonUserId: string) {
+export function invalidateUserCache(neonUserId: string): void {
   userCache.delete(neonUserId);
 }

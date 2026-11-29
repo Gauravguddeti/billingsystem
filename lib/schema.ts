@@ -27,7 +27,7 @@ export interface Business {
 export interface Category {
   id: string; // bigint mapped to string
   user_id: string; // uuid
-  business_id?: string; // bigint
+  business_id?: string | null; // bigint
   name: string;
   description?: string;
   default_hsn?: string;
@@ -50,7 +50,8 @@ export interface Customer {
 export interface Product {
   id: string; // uuid
   user_id: string; // uuid
-  category_id?: string; // bigint
+  category_id?: string | null; // bigint
+  category_name?: string;
   name: string;
   rate?: number;
   mrp?: number;
@@ -63,8 +64,8 @@ export interface Product {
 export interface Invoice {
   id: string; // uuid
   user_id: string; // uuid
-  business_id?: string; // bigint
-  category_id?: string; // bigint
+  business_id?: string | null; // bigint
+  category_id?: string | null; // bigint
   invoice_number: string;
   date: string;
   customer_name: string;
@@ -87,6 +88,7 @@ export interface Invoice {
   payment_status?: 'unpaid' | 'paid' | 'partial';
   paid_at?: string;
   amount_paid?: number;
+  payment_date?: string;
   payment_notes?: string;
   type?: 'invoice' | 'credit_note';
   reference_invoice_id?: string;
@@ -112,5 +114,6 @@ export interface InvoiceItem {
   total: number;
   mrp?: number;
   discount_amount?: number;
+  sort_order?: number;
   created_at?: string;
 }

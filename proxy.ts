@@ -2,37 +2,53 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
 // ─── Simple in-memory rate limiter ────────────────────────────────────────────
-// Limits: 120 API requests per minute per IP.
-// Note: resets on cold-start in serverless, but provides meaningful protection
-// against burst abuse within a single function instance lifetime.
-const RATE_LIMIT = 120;       // max requests
-const RATE_WINDOW_MS = 60_000; // per minute
+// Limits: 120 API requests per minute per IP (and tighter limit for auth migration).
+const RATE_LIMIT = 120;
+const AUTH_MIGRATE_LIMIT = 15;
+const RATE_WINDOW_MS = 60_000;
 
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 
-function checkRateLimit(ip: string): boolean {
+function checkRateLimit(key: string, limit: number): boolean {
   const now = Date.now();
-  const entry = rateLimitMap.get(ip);
+  const entry = rateLimitMap.get(key);
 
   if (!entry || entry.resetAt < now) {
-    // New window
-    if (rateLimitMap.size > 10_000) rateLimitMap.clear(); // safety eviction
-    rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    if (rateLimitMap.size > 10_000) rateLimitMap.clear();
+    rateLimitMap.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
     return true;
   }
 
-  if (entry.count >= RATE_LIMIT) return false; // over limit
+  if (entry.count >= limit) return false;
 
   entry.count++;
   return true;
 }
 
-export function middleware(request: NextRequest) {
+function getClientIp(request: NextRequest): string {
+  return (
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    request.headers.get('x-real-ip') ||
+    '127.0.0.1'
+  );
+}
+
+export function proxy(request: NextRequest) {
   const requestHeaders = new Headers(request.headers);
   const { pathname } = request.nextUrl;
 
-  // ── Auth routes: rewrite origin headers for Neon Auth ──────────────────────
+  // ── Auth routes: rate-limit legacy password migration & rewrite origin headers for Neon Auth ──
   if (pathname.startsWith('/api/auth/')) {
+    if (pathname === '/api/auth/migrate-user') {
+      const ip = getClientIp(request);
+      if (!checkRateLimit(`migrate:${ip}`, AUTH_MIGRATE_LIMIT)) {
+        return NextResponse.json(
+          { error: 'Too many login attempts. Please wait a minute and try again.' },
+          { status: 429, headers: { 'Retry-After': '60' } }
+        );
+      }
+    }
+
     const neonBaseUrl = process.env.NEON_AUTH_BASE_URL;
     if (neonBaseUrl) {
       try {
@@ -41,7 +57,7 @@ export function middleware(request: NextRequest) {
         requestHeaders.set('host', expected.host);
         requestHeaders.set('x-forwarded-host', expected.host);
       } catch {
-        // malformed URL — pass through unchanged
+        // Malformed URL — pass through unchanged
       }
     }
     return NextResponse.next({ request: { headers: requestHeaders } });
@@ -49,18 +65,14 @@ export function middleware(request: NextRequest) {
 
   // ── Rate limiting on all API routes ────────────────────────────────────────
   if (pathname.startsWith('/api/')) {
-    const ip =
-      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-      request.headers.get('x-real-ip') ||
-      '127.0.0.1';
+    const ip = getClientIp(request);
 
-    if (!checkRateLimit(ip)) {
-      return new NextResponse(
-        JSON.stringify({ error: 'Too many requests. Please slow down.' }),
+    if (!checkRateLimit(`api:${ip}`, RATE_LIMIT)) {
+      return NextResponse.json(
+        { error: 'Too many requests. Please slow down.' },
         {
           status: 429,
           headers: {
-            'Content-Type': 'application/json',
             'Retry-After': '60',
             'X-RateLimit-Limit': String(RATE_LIMIT),
           },
@@ -69,12 +81,16 @@ export function middleware(request: NextRequest) {
     }
   }
 
-  // ── Session guard for all matched page routes ───────────────────────────────
+  // ── Optimistic session cookie check ────────────────────────────────────────
   const token =
     request.cookies.get('__Secure-neon-auth.session_token') ||
     request.cookies.get('neon-auth.session_token');
 
   if (!token) {
+    // Return 401 JSON for API requests instead of HTML redirect
+    if (pathname.startsWith('/api/')) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
     const signInUrl = new URL('/sign-in', request.url);
     return NextResponse.redirect(signInUrl);
   }

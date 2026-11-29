@@ -1,61 +1,86 @@
-import { auth } from '@/lib/auth/server';
-import { sql, getOrCreateUser } from '@/lib/db';
-import { NextRequest } from 'next/server';
+import { sql } from '@/lib/db';
+import { getErrorMessage, jsonNoStore, requireAuthUser } from '@/lib/api-auth';
 
-export async function GET(request: NextRequest) {
+interface TopCustomerRow {
+  customer_name: string;
+  total: string | number;
+}
+
+export async function GET() {
   try {
-    const { data: session } = await auth.getSession();
-    if (!session) return Response.json({ error: 'Unauthorized' }, { status: 401 });
-    const user = await getOrCreateUser(session.user.id, session.user.email, session.user.name);
+    const authResult = await requireAuthUser();
+    if (authResult.errorResponse) return authResult.errorResponse;
+    const { user } = authResult;
 
     const [invStats] = await sql`
-      SELECT 
-        COUNT(*) as total_invoices,
-        COALESCE(SUM(grand_total), 0) as total_revenue
-      FROM invoices 
+      SELECT
+        COUNT(*) FILTER (WHERE COALESCE(type, 'invoice') != 'credit_note')::int AS total_invoices,
+        COALESCE(
+          SUM(CASE WHEN COALESCE(type, 'invoice') = 'credit_note' THEN -grand_total ELSE grand_total END),
+          0
+        ) AS total_revenue
+      FROM invoices
       WHERE user_id = ${user.id}
+        AND COALESCE(is_deleted, false) = false
     `;
 
     const [monthStats] = await sql`
-      SELECT 
-        COALESCE(SUM(grand_total), 0) as this_month_revenue
-      FROM invoices 
+      SELECT
+        COALESCE(
+          SUM(CASE WHEN COALESCE(type, 'invoice') = 'credit_note' THEN -grand_total ELSE grand_total END),
+          0
+        ) AS this_month_revenue
+      FROM invoices
       WHERE user_id = ${user.id}
-        AND date >= date_trunc('month', CURRENT_DATE)::date
+        AND COALESCE(is_deleted, false) = false
+        AND date >= date_trunc('month', (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date)::date
     `;
 
     const [custStats] = await sql`
-      SELECT COUNT(*) as total_customers
+      SELECT COUNT(*)::int AS total_customers
       FROM customers
       WHERE user_id = ${user.id}
     `;
 
     const recentInvoices = await sql`
-      SELECT id, invoice_number, customer_name, grand_total 
-      FROM invoices 
-      WHERE user_id = ${user.id} 
-      ORDER BY created_at DESC 
+      SELECT id, invoice_number, customer_name, grand_total, type, payment_status, date::text AS date
+      FROM invoices
+      WHERE user_id = ${user.id}
+        AND COALESCE(is_deleted, false) = false
+      ORDER BY
+        date DESC,
+        CASE
+          WHEN invoice_number ~ '^INV-[0-9]+$'
+          THEN substring(invoice_number from '^INV-([0-9]+)$')::bigint
+          ELSE 0
+        END DESC,
+        created_at DESC
       LIMIT 5
     `;
 
-    const topCustomers = await sql`
-      SELECT customer_name, SUM(grand_total) as total
+    const topCustomers = (await sql`
+      SELECT
+        customer_name,
+        SUM(CASE WHEN COALESCE(type, 'invoice') = 'credit_note' THEN -grand_total ELSE grand_total END) AS total
       FROM invoices
-      WHERE user_id = ${user.id} AND customer_name IS NOT NULL
+      WHERE user_id = ${user.id}
+        AND COALESCE(is_deleted, false) = false
+        AND customer_name IS NOT NULL
       GROUP BY customer_name
       ORDER BY total DESC
       LIMIT 5
-    `;
+    `) as TopCustomerRow[];
 
-    return Response.json({
-      totalRevenue: Number(invStats.total_revenue),
-      totalInvoices: Number(invStats.total_invoices),
-      thisMonthRevenue: Number(monthStats.this_month_revenue),
-      totalCustomers: Number(custStats.total_customers),
-      recentInvoices: recentInvoices,
-      topCustomers: topCustomers.map((tc: any) => [tc.customer_name, Number(tc.total)])
+    return jsonNoStore({
+      totalRevenue: Number(invStats?.total_revenue || 0),
+      totalInvoices: Number(invStats?.total_invoices || 0),
+      thisMonthRevenue: Number(monthStats?.this_month_revenue || 0),
+      totalCustomers: Number(custStats?.total_customers || 0),
+      recentInvoices,
+      topCustomers: topCustomers.map((tc) => [tc.customer_name, Number(tc.total)]),
     });
-  } catch (e: any) {
-    return Response.json({ error: e.message }, { status: 500 });
+  } catch (error) {
+    console.error('GET /api/stats error:', error);
+    return jsonNoStore({ error: getErrorMessage(error) }, 500);
   }
 }

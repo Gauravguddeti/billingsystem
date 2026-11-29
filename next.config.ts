@@ -30,25 +30,16 @@ const nextConfig: NextConfig = {
   // Compress responses
   compress: true,
 
-  // Security headers on all routes
+  // Security headers on all routes + strict no-store for mutable API responses
   async headers() {
     return [
       {
         source: '/(.*)',
         headers: securityHeaders,
       },
-      // Cache static API data: products and categories change rarely
       {
-        source: '/api/products',
-        headers: [{ key: 'Cache-Control', value: 'private, max-age=30, stale-while-revalidate=60' }],
-      },
-      {
-        source: '/api/categories',
-        headers: [{ key: 'Cache-Control', value: 'private, max-age=60, stale-while-revalidate=120' }],
-      },
-      {
-        source: '/api/settings',
-        headers: [{ key: 'Cache-Control', value: 'private, max-age=60, stale-while-revalidate=120' }],
+        source: '/api/(.*)',
+        headers: [{ key: 'Cache-Control', value: 'private, no-store, must-revalidate' }],
       },
     ];
   },
