@@ -1,25 +1,40 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
-import { Receipt, LogOut, ChevronDown } from 'lucide-react';
+import React, { useEffect, useState, useCallback } from 'react';
+import { Receipt, LogOut } from 'lucide-react';
 import { authClient } from '@/lib/auth/client';
+import { useRealtimeSync } from '@/lib/realtime-sync';
+import { Business } from '@/types';
+
+interface NavUser {
+  id?: string;
+  name?: string | null;
+  email?: string | null;
+}
 
 export function Navbar() {
-  const [user, setUser] = useState<any>(null);
-  const [business, setBusiness] = useState<any>(null);
+  const [user, setUser] = useState<NavUser | null>(null);
+  const [business, setBusiness] = useState<Business | null>(null);
   const [isLoaded, setIsLoaded] = useState(false);
+
+  const loadBusiness = useCallback(() => {
+    fetch('/api/settings', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d: Business & { error?: string }) => {
+        if (d && !d.error) setBusiness(d);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     authClient.getSession().then(({ data }) => {
       setUser(data?.user ?? null);
       setIsLoaded(true);
     });
-    // Fetch business name to display in header instead of raw username
-    fetch('/api/settings')
-      .then(r => r.json())
-      .then(d => { if (d && !d.error) setBusiness(d); })
-      .catch(() => {});
-  }, []);
+    loadBusiness();
+  }, [loadBusiness]);
+
+  useRealtimeSync(['businesses', 'settings'], loadBusiness);
 
   const handleSignOut = async () => {
     await authClient.signOut();
@@ -42,7 +57,6 @@ export function Navbar() {
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex justify-between h-14 items-center">
-          {/* Logo */}
           <div className="flex items-center gap-2.5">
             <div
               style={{
@@ -56,15 +70,11 @@ export function Navbar() {
             >
               <Receipt className="w-4 h-4 text-white" />
             </div>
-            <span className="text-white font-semibold text-base tracking-tight">
-              GST Billing
-            </span>
+            <span className="text-white font-semibold text-base tracking-tight">GST Billing</span>
           </div>
 
-          {/* Right side */}
           {isLoaded && user && (
             <div className="flex items-center gap-3">
-              {/* Business info */}
               <div className="hidden sm:flex flex-col items-end">
                 <span className="text-white text-sm font-medium leading-tight">
                   {displayName}
@@ -73,7 +83,6 @@ export function Navbar() {
                   {displayEmail}
                 </span>
               </div>
-              {/* Sign Out */}
               <button
                 onClick={handleSignOut}
                 className="flex items-center gap-1.5 text-sm font-medium transition"
@@ -84,13 +93,13 @@ export function Navbar() {
                   borderRadius: '7px',
                   padding: '5px 12px',
                 }}
-                onMouseEnter={e => {
-                  (e.currentTarget as HTMLButtonElement).style.color = '#fff';
-                  (e.currentTarget as HTMLButtonElement).style.borderColor = 'rgba(255,255,255,0.35)';
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.color = '#fff';
+                  e.currentTarget.style.borderColor = 'rgba(255,255,255,0.35)';
                 }}
-                onMouseLeave={e => {
-                  (e.currentTarget as HTMLButtonElement).style.color = '#9CA3AF';
-                  (e.currentTarget as HTMLButtonElement).style.borderColor = 'rgba(255,255,255,0.15)';
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.color = '#9CA3AF';
+                  e.currentTarget.style.borderColor = 'rgba(255,255,255,0.15)';
                 }}
                 title="Sign Out"
               >

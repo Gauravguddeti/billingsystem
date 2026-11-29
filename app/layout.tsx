@@ -22,11 +22,10 @@ export default function RootLayout({
           {`
             if ('serviceWorker' in navigator) {
               navigator.serviceWorker.getRegistrations().then(function(registrations) {
-                for(let registration of registrations) {
-                  registration.unregister().then(function(boolean) {
-                    if (boolean) {
-                      console.log('Unregistered old service worker');
-                      window.location.reload(true);
+                for (let registration of registrations) {
+                  registration.unregister().then(function(unregistered) {
+                    if (unregistered) {
+                      window.location.reload();
                     }
                   });
                 }

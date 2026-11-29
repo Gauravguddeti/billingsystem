@@ -1,22 +1,16 @@
 'use client';
 import { authClient } from '@/lib/auth/client';
-import { useState, useEffect } from 'react';
-import { useRouter } from 'next/navigation';
+import { Suspense, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 
-export default function ResetPasswordPage() {
+function ResetPasswordForm() {
   const router = useRouter();
-  const [token, setToken] = useState('');
+  const searchParams = useSearchParams();
+  const token = searchParams.get('token') || '';
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    // Get token from URL params
-    const searchParams = new URLSearchParams(window.location.search);
-    const urlToken = searchParams.get('token');
-    if (urlToken) setToken(urlToken);
-  }, []);
 
   const handleReset = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -28,15 +22,15 @@ export default function ResetPasswordPage() {
       setError('Passwords do not match');
       return;
     }
-    
+
     setLoading(true);
     setError('');
-    
+
     const { error: resetError } = await authClient.resetPassword({
       newPassword,
       token,
     });
-    
+
     if (resetError) {
       setError(resetError.message || 'Failed to reset password');
     } else {
@@ -55,7 +49,9 @@ export default function ResetPasswordPage() {
           <div>
             <label className="text-sm text-gray-300">New Password</label>
             <input
-              type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)}
+              type="password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
               className="w-full mt-1 px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-purple-500"
               required
               minLength={8}
@@ -64,14 +60,17 @@ export default function ResetPasswordPage() {
           <div>
             <label className="text-sm text-gray-300">Confirm Password</label>
             <input
-              type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)}
+              type="password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
               className="w-full mt-1 px-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-white focus:outline-none focus:border-purple-500"
               required
               minLength={8}
             />
           </div>
           <button
-            type="submit" disabled={loading || !token}
+            type="submit"
+            disabled={loading || !token}
             className="w-full py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg font-medium disabled:opacity-50 transition"
           >
             {loading ? 'Resetting...' : 'Reset Password'}
@@ -79,5 +78,19 @@ export default function ResetPasswordPage() {
         </form>
       </div>
     </div>
+  );
+}
+
+export default function ResetPasswordPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen flex items-center justify-center bg-gray-950 text-gray-400">
+          Loading...
+        </div>
+      }
+    >
+      <ResetPasswordForm />
+    </Suspense>
   );
 }

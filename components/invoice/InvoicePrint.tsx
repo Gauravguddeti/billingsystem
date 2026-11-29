@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React from 'react';
 import { Invoice, InvoiceItem, Business } from '@/types';
+import { formatDateOnly } from '@/lib/invoice-utils';
 
 interface InvoicePrintProps {
   invoice: Invoice;
@@ -11,35 +12,38 @@ interface InvoicePrintProps {
   previewMode?: boolean;
 }
 
-export function InvoicePrint({ invoice, items, business, gstEnabled = true, previewMode = false }: InvoicePrintProps) {
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => { setMounted(true); }, []);
-  if (!mounted) return null;
+export function InvoicePrint({
+  invoice,
+  items,
+  business,
+  gstEnabled = true,
+  previewMode = false,
+}: InvoicePrintProps) {
+  const validItems = items.filter((i) => i.item_name && i.item_name.trim() !== '');
 
-  const validItems = items.filter(i => i.item_name && i.item_name.trim() !== '');
-  
-  // Use same logic as original HTML for small invoice styling
   const isSmall = validItems.length <= 5;
-  const hasDisc = validItems.some(i => (i.discount && Number(i.discount) > 0) || (i.discount_amount && Number(i.discount_amount) > 0));
-  const hasFreeQty = validItems.some(i => i.free_qty && Number(i.free_qty) > 0);
-  const hasMrp = validItems.some(i => i.mrp && Number(i.mrp) > 0);
+  const hasDisc = validItems.some(
+    (i) =>
+      (i.discount && Number(i.discount) > 0) ||
+      (i.discount_amount && Number(i.discount_amount) > 0)
+  );
+  const hasMrp = validItems.some((i) => i.mrp && Number(i.mrp) > 0);
 
-  // Spans calculation matching original:
-  // Base columns before Total: #, Item, HSN, Qty, Unit, Free, Rate
-  // +1 if MRP, +1 if Disc, +1 if Taxable
-  // Wait, original leftSpan = hasMrp ? 8 : 7
   let leftSpan = 7;
   if (hasMrp) leftSpan++;
-  
+
   let rightSpan = 1; // Total column
   if (hasDisc) rightSpan++;
   if (gstEnabled) rightSpan++; // Taxable
 
-  const totalQty = validItems.reduce((acc, curr) => acc + Number(curr.quantity), 0);
+  const totalQty = validItems.reduce((acc, curr) => acc + (Number(curr.quantity) || 0), 0);
+  const formattedDate = formatDateOnly(invoice.date);
 
   return (
     <>
-      <style dangerouslySetInnerHTML={{__html: `
+      <style
+        dangerouslySetInnerHTML={{
+          __html: `
         @page { size: A4 portrait; margin: 0; }
         @media print {
           .no-print { display: none !important; }
@@ -67,14 +71,20 @@ export function InvoicePrint({ invoice, items, business, gstEnabled = true, prev
           .small-invoice div[style] { margin-bottom: 5px !important; }
         }
         ${!previewMode ? '@media screen { .print-container:not(.preview-mode) { display: none; } }' : ''}
-      `}} />
-      <div id="print-area" className={`print-container bg-white text-black ${isSmall ? 'small-invoice' : ''} ${previewMode ? 'preview-mode shadow-2xl p-8 max-w-4xl mx-auto mb-8' : ''}`}>
-        
-        {/* Header exact match to index.html */}
+      `,
+        }}
+      />
+      <div
+        id="print-area"
+        className={`print-container bg-white text-black ${isSmall ? 'small-invoice' : ''} ${previewMode ? 'preview-mode shadow-2xl p-8 max-w-4xl mx-auto mb-8' : ''}`}
+      >
         <div className="print-header">
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '20px' }}>
             <div>
-              <h1 className="font-black text-black" style={{ fontSize: '28px', fontWeight: 'bold', margin: '0 0 10px 0' }}>
+              <h1
+                className="font-black text-black"
+                style={{ fontSize: '28px', fontWeight: 'bold', margin: '0 0 10px 0' }}
+              >
                 <strong>{business?.name || 'Business Name'}</strong>
               </h1>
               <p style={{ margin: '2px 0', fontSize: '13px' }}>{business?.address || ''}</p>
@@ -84,20 +94,28 @@ export function InvoicePrint({ invoice, items, business, gstEnabled = true, prev
             </div>
             <div style={{ textAlign: 'right' }}>
               <h2 style={{ fontSize: '22px', fontWeight: 'bold', margin: '0 0 10px 0' }}>
-                {gstEnabled ? 'TAX INVOICE' : 'INVOICE'}
+                {invoice.type === 'credit_note'
+                  ? 'CREDIT NOTE'
+                  : gstEnabled
+                    ? 'TAX INVOICE'
+                    : 'INVOICE'}
               </h2>
               <p style={{ margin: '2px 0', fontSize: '13px' }}>
-                <strong>Invoice #: </strong>{invoice.invoice_number}
+                <strong>Invoice #: </strong>
+                {invoice.invoice_number}
               </p>
               <p style={{ margin: '2px 0', fontSize: '13px' }}>
-                <strong>Date: </strong>{new Date(invoice.date).toISOString().split('T')[0]}
+                <strong>Date: </strong>
+                {formattedDate}
               </p>
             </div>
           </div>
 
           <div style={{ marginBottom: '20px', padding: '10px', border: '1px solid #000' }}>
             <h3 style={{ fontSize: '15px', fontWeight: 'bold', margin: '0 0 5px 0' }}>Bill To:</h3>
-            <p style={{ margin: '2px 0', fontSize: '14px', fontWeight: 'bold' }}>{invoice.customer_name}</p>
+            <p style={{ margin: '2px 0', fontSize: '14px', fontWeight: 'bold' }}>
+              {invoice.customer_name}
+            </p>
             <p style={{ margin: '2px 0', fontSize: '13px' }}>{invoice.customer_address}</p>
             {invoice.customer_phone && (
               <p style={{ margin: '2px 0', fontSize: '13px' }}>Phone: {invoice.customer_phone}</p>
@@ -108,7 +126,6 @@ export function InvoicePrint({ invoice, items, business, gstEnabled = true, prev
           </div>
         </div>
 
-        {/* Items Table exact match to index.html */}
         <table className="invoice-table">
           <thead>
             <tr>
@@ -127,106 +144,179 @@ export function InvoicePrint({ invoice, items, business, gstEnabled = true, prev
           </thead>
           <tbody>
             {validItems.map((it, idx) => {
-              const freeText = (it.free_qty && Number(it.free_qty) > 0)
-                ? `${it.free_qty} ${it.free_unit || 'Pcs'}`
-                : '0';
+              const freeText =
+                it.free_qty && Number(it.free_qty) > 0
+                  ? `${it.free_qty} ${it.free_unit || 'Pcs'}`
+                  : '0';
               const discAmount = Number(it.discount_amount || 0);
               const discPct = Number(it.discount || 0);
               const discPctLabel = discPct % 1 === 0 ? discPct.toString() : discPct.toFixed(2);
-              
+
               return (
                 <tr key={idx}>
                   <td>{idx + 1}</td>
                   <td>{it.item_name}</td>
                   <td>{it.hsn || '-'}</td>
-                  {hasMrp && <td style={{ textAlign: 'right' }}>₹{Number(it.mrp || 0).toFixed(2)}</td>}
+                  {hasMrp && (
+                    <td style={{ textAlign: 'right' }}>₹{Number(it.mrp || 0).toFixed(2)}</td>
+                  )}
                   <td>{it.quantity}</td>
                   <td>{it.unit || 'Pcs'}</td>
                   <td>{freeText}</td>
                   <td style={{ textAlign: 'right' }}>₹{Number(it.rate).toFixed(2)}</td>
                   {hasDisc && (
-                    <td style={{ textAlign: 'right', color: discAmount > 0 || discPct > 0 ? '#c00' : 'inherit' }}>
-                      {discAmount > 0 ? `-₹${discAmount.toFixed(2)}` : discPct > 0 ? `${discPctLabel}%` : '—'}
+                    <td
+                      style={{
+                        textAlign: 'right',
+                        color: discAmount > 0 || discPct > 0 ? '#c00' : 'inherit',
+                      }}
+                    >
+                      {discAmount > 0
+                        ? `-₹${discAmount.toFixed(2)}`
+                        : discPct > 0
+                          ? `${discPctLabel}%`
+                          : '—'}
                     </td>
                   )}
-                  {gstEnabled && <td style={{ textAlign: 'right' }}>₹{Number(it.base_amount || 0).toFixed(2)}</td>}
+                  {gstEnabled && (
+                    <td style={{ textAlign: 'right' }}>₹{Number(it.base_amount || 0).toFixed(2)}</td>
+                  )}
                   <td style={{ textAlign: 'right' }}>₹{Number(it.total).toFixed(2)}</td>
                 </tr>
               );
             })}
 
             <tr>
-              <td colSpan={leftSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>Subtotal:</td>
-              <td colSpan={rightSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>₹{Number(invoice.subtotal).toFixed(2)}</td>
+              <td colSpan={leftSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>
+                Subtotal:
+              </td>
+              <td colSpan={rightSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>
+                ₹{Number(invoice.subtotal).toFixed(2)}
+              </td>
             </tr>
-            
+
             {(Number(invoice.discount) > 0 || Number(invoice.discount_amount) > 0) && (
               <tr>
                 <td colSpan={leftSpan} style={{ textAlign: 'right' }}>
-                  Discount {Number(invoice.discount_amount) > 0 ? `(₹${invoice.discount_amount})` : `(${invoice.discount}%)`}:
+                  Discount{' '}
+                  {Number(invoice.discount) > 0
+                    ? `(${invoice.discount}%)`
+                    : `(₹${Number(invoice.discount_amount || 0).toFixed(2)})`}
+                  :
                 </td>
-                <td colSpan={rightSpan} style={{ textAlign: 'right' }}>-₹{Number(invoice.discount_amount || 0).toFixed(2)}</td>
+                <td colSpan={rightSpan} style={{ textAlign: 'right' }}>
+                  -₹{Number(invoice.discount_amount || 0).toFixed(2)}
+                </td>
               </tr>
             )}
 
             {(Number(invoice.discount) > 0 || Number(invoice.discount_amount) > 0) && (
               <tr>
-                <td colSpan={leftSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>After Discount:</td>
-                <td colSpan={rightSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>₹{Number(invoice.after_discount || 0).toFixed(2)}</td>
+                <td colSpan={leftSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>
+                  After Discount:
+                </td>
+                <td colSpan={rightSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>
+                  ₹{Number(invoice.after_discount || 0).toFixed(2)}
+                </td>
               </tr>
             )}
 
             {gstEnabled && (
               <tr>
-                <td colSpan={leftSpan} style={{ textAlign: 'right' }}>CGST @ 2.5%:</td>
-                <td colSpan={rightSpan} style={{ textAlign: 'right' }}>₹{Number(invoice.cgst).toFixed(2)}</td>
+                <td colSpan={leftSpan} style={{ textAlign: 'right' }}>
+                  CGST @ 2.5%:
+                </td>
+                <td colSpan={rightSpan} style={{ textAlign: 'right' }}>
+                  ₹{Number(invoice.cgst).toFixed(2)}
+                </td>
               </tr>
             )}
 
             {gstEnabled && (
               <tr>
-                <td colSpan={leftSpan} style={{ textAlign: 'right' }}>SGST @ 2.5%:</td>
-                <td colSpan={rightSpan} style={{ textAlign: 'right' }}>₹{Number(invoice.sgst).toFixed(2)}</td>
+                <td colSpan={leftSpan} style={{ textAlign: 'right' }}>
+                  SGST @ 2.5%:
+                </td>
+                <td colSpan={rightSpan} style={{ textAlign: 'right' }}>
+                  ₹{Number(invoice.sgst).toFixed(2)}
+                </td>
               </tr>
             )}
 
             <tr>
-              <td colSpan={leftSpan + rightSpan} style={{ textAlign: 'right', fontSize: '10px', color: '#555', paddingTop: '4px' }}>
+              <td
+                colSpan={leftSpan + rightSpan}
+                style={{ textAlign: 'right', fontSize: '10px', color: '#555', paddingTop: '4px' }}
+              >
                 Total Qty: {totalQty}
               </td>
             </tr>
-            
+
             <tr>
-              <td colSpan={leftSpan} style={{ textAlign: 'right', fontWeight: 'bold', fontSize: '16px' }}>GRAND TOTAL:</td>
-              <td colSpan={rightSpan} style={{ textAlign: 'right', fontWeight: 'bold', fontSize: '16px' }}>₹{Number(invoice.grand_total).toFixed(2)}</td>
+              <td colSpan={leftSpan} style={{ textAlign: 'right', fontWeight: 'bold', fontSize: '16px' }}>
+                GRAND TOTAL:
+              </td>
+              <td colSpan={rightSpan} style={{ textAlign: 'right', fontWeight: 'bold', fontSize: '16px' }}>
+                ₹{Number(invoice.grand_total).toFixed(2)}
+              </td>
             </tr>
           </tbody>
         </table>
 
-        {/* Footer exact match to index.html */}
         <div className="print-footer">
           <p style={{ fontSize: '13px', marginBottom: '15px' }}>
-            <strong>Amount in Words: </strong>{invoice.amount_words}
+            <strong>Amount in Words: </strong>
+            {invoice.amount_words}
           </p>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '20px' }}>
             <div>
-              <p style={{ fontSize: '13px', margin: '2px 0' }}><strong>Bank Details:</strong></p>
-              <p style={{ fontSize: '12px', margin: '2px 0' }}>Bank: {business?.bank_name || ''}</p>
-              {business?.branch_name && <p style={{ fontSize: '12px', margin: '2px 0' }}>Branch: {business.branch_name}</p>}
-              <p style={{ fontSize: '12px', margin: '2px 0' }}>A/C: {business?.account_no || ''}</p>
+              <p style={{ fontSize: '13px', margin: '2px 0' }}>
+                <strong>Bank Details:</strong>
+              </p>
+              <p style={{ fontSize: '12px', margin: '2px 0' }}>
+                Bank: {business?.bank_name || ''}
+              </p>
+              {business?.branch_name && (
+                <p style={{ fontSize: '12px', margin: '2px 0' }}>Branch: {business.branch_name}</p>
+              )}
+              <p style={{ fontSize: '12px', margin: '2px 0' }}>
+                A/C: {business?.account_no || ''}
+              </p>
               <p style={{ fontSize: '12px', margin: '2px 0' }}>IFSC: {business?.ifsc || ''}</p>
-              {business?.upi_id && <p style={{ fontSize: '12px', margin: '2px 0' }}>UPI: {business.upi_id}</p>}
+              {business?.upi_id && (
+                <p style={{ fontSize: '12px', margin: '2px 0' }}>UPI: {business.upi_id}</p>
+              )}
             </div>
             <div style={{ textAlign: 'right' }}>
-              <p style={{ fontSize: '13px', margin: '2px 0' }}>For {business?.name || 'Business'}</p>
+              <p style={{ fontSize: '13px', margin: '2px 0' }}>
+                For {business?.name || 'Business'}
+              </p>
               <div className="signature-gap" style={{ height: '60px' }}></div>
-              <p style={{ fontSize: '13px', margin: '2px 0', borderTop: '1px solid #000', paddingTop: '5px' }}>
+              <p
+                style={{
+                  fontSize: '13px',
+                  margin: '2px 0',
+                  borderTop: '1px solid #000',
+                  paddingTop: '5px',
+                }}
+              >
                 Authorized Signatory
               </p>
             </div>
           </div>
-          <p style={{ textAlign: 'center', fontSize: '11px', marginTop: '8px', borderTop: '1px dashed #aaa', paddingTop: '6px', fontStyle: 'italic' }}>
-            <strong>Terms: </strong>{business?.terms_conditions || 'Cheque Bouncing Charges ₹500. Thank you for your business!'}
+          <p
+            style={{
+              textAlign: 'center',
+              fontSize: '11px',
+              marginTop: '8px',
+              borderTop: '1px dashed #aaa',
+              paddingTop: '6px',
+              fontStyle: 'italic',
+            }}
+          >
+            <strong>Terms: </strong>
+            {business?.terms_conditions ||
+              'Cheque Bouncing Charges ₹500. Thank you for your business!'}
           </p>
         </div>
       </div>

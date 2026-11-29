@@ -3,10 +3,8 @@
 import React, { useRef, useState } from 'react';
 import { Spinner } from '../ui/Spinner';
 import { Camera } from 'lucide-react';
-import { InvoiceItem } from '@/types';
-import { defaultRow } from '@/hooks/useInvoice';
 
-interface OrderBlock {
+export interface OrderBlock {
   customerName: string | null;
   customerAddress: string | null;
   date: string | null;
@@ -20,7 +18,11 @@ interface ImportOrderButtonProps {
   onError: (msg: string) => void;
 }
 
-export function ImportOrderButton({ onExtractSuccess, onMultipleOrders, onError }: ImportOrderButtonProps) {
+export function ImportOrderButton({
+  onExtractSuccess,
+  onMultipleOrders,
+  onError,
+}: ImportOrderButtonProps) {
   const [loading, setLoading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -30,7 +32,6 @@ export function ImportOrderButton({ onExtractSuccess, onMultipleOrders, onError 
 
     if (file.type === 'application/pdf') {
       onError('Please take a screenshot instead of uploading PDF');
-      // Reset input
       if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
@@ -52,21 +53,23 @@ export function ImportOrderButton({ onExtractSuccess, onMultipleOrders, onError 
       });
 
       if (!res.ok) {
-        const errorData = await res.json();
+        const errorData = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errorData.error || 'Failed to extract order');
       }
 
-      const data = await res.json();
-      
+      const data = (await res.json()) as { orders?: OrderBlock[] };
+
       if (!data.orders || !Array.isArray(data.orders) || data.orders.length === 0) {
         throw new Error('No orders found in the image');
       }
 
       // Filter out zero quantity items from all orders
-      const filteredOrders = data.orders.map((o: any) => ({
-        ...o,
-        items: (o.items || []).filter((i: any) => i.qty > 0)
-      })).filter((o: any) => o.items.length > 0);
+      const filteredOrders = data.orders
+        .map((o) => ({
+          ...o,
+          items: (o.items || []).filter((i) => Number(i.qty) > 0),
+        }))
+        .filter((o) => o.items.length > 0);
 
       if (filteredOrders.length === 0) {
         throw new Error('No valid items found in the image');
@@ -77,8 +80,9 @@ export function ImportOrderButton({ onExtractSuccess, onMultipleOrders, onError 
       } else {
         onMultipleOrders(filteredOrders);
       }
-    } catch (err: any) {
-      onError(err.message || 'Something went wrong');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Something went wrong';
+      onError(msg);
     } finally {
       setLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -87,20 +91,24 @@ export function ImportOrderButton({ onExtractSuccess, onMultipleOrders, onError 
 
   return (
     <>
-      <input 
-        type="file" 
-        accept="image/*" 
+      <input
+        type="file"
+        accept="image/*"
         capture="environment"
-        ref={fileInputRef} 
-        onChange={handleFileChange} 
-        className="hidden" 
+        ref={fileInputRef}
+        onChange={handleFileChange}
+        className="hidden"
       />
       <button
         onClick={() => fileInputRef.current?.click()}
         disabled={loading}
         className="border-2 border-purple-500 text-purple-600 hover:bg-purple-50 px-4 md:px-5 py-2 md:py-3 rounded-lg transition font-semibold text-sm md:text-base flex items-center gap-2 disabled:opacity-60"
       >
-        {loading ? <Spinner className="w-5 h-5 border-2 border-purple-500 border-t-transparent rounded-full animate-spin inline-block" /> : <Camera className="w-5 h-5" />}
+        {loading ? (
+          <Spinner className="w-5 h-5 border-2 border-purple-500 border-t-transparent rounded-full animate-spin inline-block" />
+        ) : (
+          <Camera className="w-5 h-5" />
+        )}
         {loading ? 'Reading...' : 'Import Order'}
       </button>
     </>

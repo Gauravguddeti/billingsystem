@@ -1,8 +1,34 @@
 import { useState, useEffect } from 'react';
 import { InvoiceItem } from '@/types';
+import { formatDateOnly, getLocalTodayDateString, normalizeInvoiceItem } from '@/lib/invoice-utils';
+
+export function createDefaultRow(): InvoiceItem {
+  const id =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return {
+    id,
+    invoice_id: '',
+    item_name: '',
+    hsn: '33074100',
+    quantity: 1,
+    unit: 'Pcs',
+    rate: 0,
+    free_qty: 0,
+    free_unit: 'Pcs',
+    discount: 0,
+    base_amount: 0,
+    cgst: 0,
+    sgst: 0,
+    total: 0,
+    mrp: 0,
+    discount_amount: 0,
+  };
+}
 
 export const defaultRow: InvoiceItem = {
-  id: Date.now().toString(),
+  id: 'default-row-0',
   invoice_id: '',
   item_name: '',
   hsn: '33074100',
@@ -20,84 +46,161 @@ export const defaultRow: InvoiceItem = {
   discount_amount: 0,
 };
 
-export function useInvoice() {
-  const [customerName, setCustomerName] = useState('');
-  const [customerPhone, setCustomerPhone] = useState('');
-  const [customerAddress, setCustomerAddress] = useState('');
-  const [customerGstin, setCustomerGstin] = useState('');
-  const [items, setItems] = useState<InvoiceItem[]>([{ ...defaultRow }]);
-  const [invoiceDate, setInvoiceDate] = useState(new Date().toLocaleDateString('en-CA'));
-  const [taxInclusive, setTaxInclusive] = useState(false);
-  const [overallDiscount, setOverallDiscount] = useState(0);
-  const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
-  const [categoryId, setCategoryId] = useState('');
-  const [isEditMode, setIsEditMode] = useState(false);
-  const [isDraftRestored, setIsDraftRestored] = useState(false);
-  const [lastSaved, setLastSaved] = useState<Date | null>(null);
+interface DraftPayload {
+  customerName?: string;
+  customerPhone?: string;
+  customerAddress?: string;
+  customerGstin?: string;
+  items?: Partial<InvoiceItem>[];
+  invoiceDate?: string;
+  taxInclusive?: boolean;
+  overallDiscount?: number;
+  overallDiscPct?: number;
+  categoryId?: string;
+  savedAt?: string;
+}
 
-  // 1. Draft restore on mount
+function readInitialDraft(initialInvoiceId?: string): {
+  draft: DraftPayload | null;
+  restored: boolean;
+} {
+  if (initialInvoiceId || typeof window === 'undefined') {
+    return { draft: null, restored: false };
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('duplicate') === '1' || params.get('credit_note') === '1') {
+    return { draft: null, restored: false };
+  }
+
+  const raw = localStorage.getItem('invoiceDraft');
+  if (!raw) return { draft: null, restored: false };
+
+  try {
+    const parsed = JSON.parse(raw) as DraftPayload;
+    const hasContent =
+      Boolean(parsed.customerName?.trim()) ||
+      Boolean(parsed.items?.some((i) => i.item_name?.trim()));
+    if (!hasContent) return { draft: null, restored: false };
+    return { draft: parsed, restored: true };
+  } catch {
+    return { draft: null, restored: false };
+  }
+}
+
+export function useInvoice(initialInvoiceId?: string) {
+  const [initialState] = useState<{ draft: DraftPayload | null; restored: boolean }>(() =>
+    readInitialDraft(initialInvoiceId)
+  );
+  const initialDraft = initialState.draft;
+
+  const [customerName, setCustomerName] = useState(initialDraft?.customerName || '');
+  const [customerPhone, setCustomerPhone] = useState(initialDraft?.customerPhone || '');
+  const [customerAddress, setCustomerAddress] = useState(initialDraft?.customerAddress || '');
+  const [customerGstin, setCustomerGstin] = useState(initialDraft?.customerGstin || '');
+  const [items, setItems] = useState<InvoiceItem[]>(() =>
+    initialDraft?.items && initialDraft.items.length > 0
+      ? initialDraft.items.map((item, idx) => ({
+          ...normalizeInvoiceItem(item),
+          id: item.id || `draft-row-${idx}-${Date.now()}`,
+        }))
+      : [createDefaultRow()]
+  );
+  const [invoiceDate, setInvoiceDate] = useState(() =>
+    initialDraft?.invoiceDate
+      ? formatDateOnly(initialDraft.invoiceDate)
+      : getLocalTodayDateString()
+  );
+  const [taxInclusive, setTaxInclusive] = useState(Boolean(initialDraft?.taxInclusive));
+  const [overallDiscount, setOverallDiscount] = useState(Number(initialDraft?.overallDiscount) || 0);
+  const [overallDiscPct, setOverallDiscPct] = useState(Number(initialDraft?.overallDiscPct) || 0);
+  const [categoryId, setCategoryId] = useState(initialDraft?.categoryId || '');
+  const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(
+    initialInvoiceId ?? null
+  );
+  const [isEditMode, setIsEditMode] = useState<boolean>(Boolean(initialInvoiceId));
+  const [isDraftRestored, setIsDraftRestored] = useState<boolean>(
+    initialState.restored
+  );
+  const [lastSaved, setLastSaved] = useState<Date | null>(() =>
+    initialDraft?.savedAt ? new Date(initialDraft.savedAt) : null
+  );
+
+  // Debounced draft auto-save (skips edit mode and empty forms)
   useEffect(() => {
-    if (editingInvoiceId) return; // never restore draft in edit mode
+    if (isEditMode || editingInvoiceId) return;
+    const hasContent = customerName.trim() || items.some((i) => i.item_name.trim());
+    if (!hasContent) return;
 
-    // Do not restore draft if we are duplicating or creating a credit note
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('duplicate') === '1' || params.get('credit_note') === '1') {
-        return;
-      }
-    }
-
-    const draft = localStorage.getItem('invoiceDraft');
-    if (draft) {
+    const timer = setTimeout(() => {
+      const now = new Date();
       try {
-        const parsed = JSON.parse(draft);
-        // Only restore if draft has meaningful content
-        const hasContent = parsed.customerName?.trim() || parsed.items?.some((i: InvoiceItem) => i.item_name?.trim());
-        if (!hasContent) return;
-        setCustomerName(parsed.customerName || '');
-        setCustomerPhone(parsed.customerPhone || '');
-        setCustomerAddress(parsed.customerAddress || '');
-        setCustomerGstin(parsed.customerGstin || '');
-        setItems(parsed.items?.length > 0 ? parsed.items : [{ ...defaultRow }]);
-        setInvoiceDate(parsed.invoiceDate || new Date().toLocaleDateString('en-CA'));
-        setTaxInclusive(parsed.taxInclusive || false);
-        setOverallDiscount(parsed.overallDiscount || 0);
-        setCategoryId(parsed.categoryId || '');
-        setIsDraftRestored(true);
-        if (parsed.savedAt) setLastSaved(new Date(parsed.savedAt));
-      } catch (e) {
-        console.error('Failed to parse draft', e);
+        localStorage.setItem(
+          'invoiceDraft',
+          JSON.stringify({
+            customerName,
+            customerPhone,
+            customerAddress,
+            customerGstin,
+            items,
+            invoiceDate,
+            taxInclusive,
+            overallDiscount,
+            overallDiscPct,
+            categoryId,
+            savedAt: now.toISOString(),
+          })
+        );
+        setLastSaved(now);
+      } catch {
+        // Ignore storage quota errors
       }
-    }
-  }, [editingInvoiceId]);
+    }, 150);
 
-  // 2. Draft auto-save — only when form has content and not in edit mode
-  useEffect(() => {
-    if (isEditMode) return;
-    const hasContent = customerName.trim() || items.some(i => i.item_name.trim());
-    if (!hasContent) return; // don't overwrite a real draft with blank state
-    const now = new Date();
-    localStorage.setItem('invoiceDraft', JSON.stringify({
-      customerName, customerPhone, customerAddress, customerGstin,
-      items, invoiceDate, taxInclusive, overallDiscount, categoryId,
-      savedAt: now.toISOString(),
-    }));
-    setLastSaved(now);
-  }, [customerName, customerPhone, customerAddress, customerGstin, items, invoiceDate, taxInclusive, overallDiscount, categoryId, isEditMode]);
+    return () => clearTimeout(timer);
+  }, [
+    customerName,
+    customerPhone,
+    customerAddress,
+    customerGstin,
+    items,
+    invoiceDate,
+    taxInclusive,
+    overallDiscount,
+    overallDiscPct,
+    categoryId,
+    isEditMode,
+    editingInvoiceId,
+  ]);
 
   return {
-    customerName, setCustomerName,
-    customerPhone, setCustomerPhone,
-    customerAddress, setCustomerAddress,
-    customerGstin, setCustomerGstin,
-    items, setItems,
-    invoiceDate, setInvoiceDate,
-    taxInclusive, setTaxInclusive,
-    overallDiscount, setOverallDiscount,
-    categoryId, setCategoryId,
-    editingInvoiceId, setEditingInvoiceId,
-    isEditMode, setIsEditMode,
-    isDraftRestored, setIsDraftRestored,
+    customerName,
+    setCustomerName,
+    customerPhone,
+    setCustomerPhone,
+    customerAddress,
+    setCustomerAddress,
+    customerGstin,
+    setCustomerGstin,
+    items,
+    setItems,
+    invoiceDate,
+    setInvoiceDate,
+    taxInclusive,
+    setTaxInclusive,
+    overallDiscount,
+    setOverallDiscount,
+    overallDiscPct,
+    setOverallDiscPct,
+    categoryId,
+    setCategoryId,
+    editingInvoiceId,
+    setEditingInvoiceId,
+    isEditMode,
+    setIsEditMode,
+    isDraftRestored,
+    setIsDraftRestored,
     lastSaved,
+    setLastSaved,
   };
 }

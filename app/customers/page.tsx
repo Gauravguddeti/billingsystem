@@ -4,9 +4,11 @@ import { CustomerList } from '@/components/customers/CustomerList';
 import { auth } from '@/lib/auth/server';
 import { redirect } from 'next/navigation';
 
+export const dynamic = 'force-dynamic';
+
 export default async function CustomersPage() {
   const { data: session } = await auth.getSession();
-  
+
   if (!session) {
     redirect('/sign-in');
   }

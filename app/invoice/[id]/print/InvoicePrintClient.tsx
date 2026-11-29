@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect } from 'react';
+import React from 'react';
 import { Printer, ArrowLeft } from 'lucide-react';
 import { InvoicePrint } from '@/components/invoice/InvoicePrint';
 import { Invoice, InvoiceItem, Business } from '@/types';
@@ -14,7 +14,6 @@ interface Props {
 export default function InvoicePrintClient({ invoice, items, business }: Props) {
   return (
     <>
-      {/* Print control bar — hidden when printing */}
       <div
         className="no-print"
         style={{
@@ -49,8 +48,10 @@ export default function InvoicePrintClient({ invoice, items, business }: Props) 
         </button>
       </div>
 
-      {/* Invoice preview */}
-      <div style={{ padding: '24px', background: '#F3F4F6', minHeight: 'calc(100vh - 48px)' }} className="no-print-bg">
+      <div
+        style={{ padding: '24px', background: '#F3F4F6', minHeight: 'calc(100vh - 48px)' }}
+        className="no-print-bg"
+      >
         <InvoicePrint
           invoice={invoice}
           items={items}
