@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useRouter } from 'next/navigation';
 import { Plus, Trash2 } from 'lucide-react';
 import { createPortal } from 'react-dom';
 
@@ -42,6 +43,8 @@ function makeSnapshot(state: {
 }
 
 export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string }) {
+  const router = useRouter();
+  const isEditingExisting = Boolean(initialInvoiceId);
   const {
     customerName,
     setCustomerName,
@@ -262,6 +265,11 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
         });
 
         const params = new URLSearchParams(window.location.search);
+        const updatedNum = params.get('updated');
+        if (updatedNum) {
+          showToast(`✅ Updated ${updatedNum} — ready for new invoice`, 'success');
+          window.history.replaceState({}, '', '/invoice');
+        }
         if (params.get('duplicate') === '1') {
           try {
             const raw = sessionStorage.getItem('duplicateInvoice');
@@ -392,13 +400,20 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
   );
 
   const proceedWithNewInvoice = async () => {
+    localStorage.removeItem('invoiceDraft');
+    sessionStorage.removeItem('duplicateInvoice');
+    sessionStorage.removeItem('creditNoteSource');
+
+    if (isEditingExisting) {
+      router.push('/invoice');
+      return;
+    }
+
     setIsEditMode(false);
     setEditingInvoiceId(null);
     setIsDraftRestored(false);
     setLastSaved(null);
-    localStorage.removeItem('invoiceDraft');
-    sessionStorage.removeItem('duplicateInvoice');
-    sessionStorage.removeItem('creditNoteSource');
+    setSavedSnapshot(null);
 
     const blankItems = [createDefaultRow()];
     const today = getLocalTodayDateString();
@@ -532,7 +547,8 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
 
     setSaving(true);
 
-    const isUpdate = Boolean(isEditMode && editingInvoiceId);
+    const isUpdate = Boolean(editingInvoiceId);
+    const wasEditingExisting = isEditingExisting || isEditMode;
     const trimmedInvNum = invoiceNumber.trim();
     const useAutoNumber =
       !isUpdate && (!trimmedInvNum || trimmedInvNum === suggestedInvoiceNumber);
@@ -577,32 +593,33 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
 
       const assignedNumber = responseData.invoice_number || payload.invoice_number;
 
-      // Stay attached to the saved invoice ID so subsequent clicks to Save perform an update (PUT),
-      // preventing accidental duplicate POSTs / 409 conflicts.
+      // Stay attached to the saved invoice ID so subsequent clicks to Save on a newly
+      // created bill perform an update (PUT) instead of a duplicate POST / 409 conflict.
       setInvoiceNumber(assignedNumber);
-      setIsEditMode(true);
       setEditingInvoiceId(responseData.id);
       setIsDraftRestored(false);
       localStorage.removeItem('invoiceDraft');
       sessionStorage.removeItem('duplicateInvoice');
       sessionStorage.removeItem('creditNoteSource');
 
-      setSavedSnapshot(
-        makeSnapshot({
-          invoiceNumber: assignedNumber,
-          invoiceDate: formatDateOnly(responseData.date || invoiceDate),
-          customerName: customerName.trim(),
-          customerPhone: customerPhone.trim(),
-          customerAddress: customerAddress.trim(),
-          customerGstin: customerGstin.trim(),
-          taxBillMode,
-          overallDiscount,
-          overallDiscPct,
-          categoryId,
-          isCreditNote,
-          items,
-        })
-      );
+      if (!wasEditingExisting) {
+        setSavedSnapshot(
+          makeSnapshot({
+            invoiceNumber: assignedNumber,
+            invoiceDate: formatDateOnly(responseData.date || invoiceDate),
+            customerName: customerName.trim(),
+            customerPhone: customerPhone.trim(),
+            customerAddress: customerAddress.trim(),
+            customerGstin: customerGstin.trim(),
+            taxBillMode,
+            overallDiscount,
+            overallDiscPct,
+            categoryId,
+            isCreditNote,
+            items,
+          })
+        );
+      }
 
       // Auto-save any brand-new products without creating case/whitespace duplicates
       let addedNewProduct = false;
@@ -643,6 +660,11 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
           ? ['invoices', 'customers', 'stats', 'products']
           : ['invoices', 'customers', 'stats']
       );
+
+      if (wasEditingExisting) {
+        router.push(`/invoice?updated=${encodeURIComponent(assignedNumber)}`);
+        return;
+      }
 
       showToast(`✅ Saved ${assignedNumber} — review and print when ready`, 'success');
     } catch (err) {
@@ -734,11 +756,38 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
   return (
     <>
       <div
-        className={`bg-white rounded-xl shadow-lg p-6 md:p-8 no-print mb-8 transition-colors ${isDragOver ? 'border-4 border-dashed border-purple-500 bg-purple-50' : ''}`}
+        className={`bg-white rounded-xl shadow-lg p-6 md:p-8 no-print mb-8 transition-colors ${
+          isDragOver
+            ? 'border-4 border-dashed border-purple-500 bg-purple-50'
+            : isEditMode
+              ? 'border-2 border-amber-400 ring-2 ring-amber-100'
+              : ''
+        }`}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
       >
+        {isEditMode && (
+          <div className="mb-6 -mx-6 md:-mx-8 -mt-6 md:-mt-8 px-6 py-3 bg-amber-50 border-b border-amber-200 rounded-t-xl flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold uppercase tracking-wide bg-amber-500 text-white whitespace-nowrap">
+                ✏️ Editing Mode
+              </span>
+              <span className="text-sm font-medium text-amber-950">
+                Editing existing bill{' '}
+                <strong className="font-bold whitespace-nowrap">{invoiceNumber}</strong> — saving
+                will update this bill and open a new invoice.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleNewInvoice}
+              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 transition whitespace-nowrap"
+            >
+              ✕ Cancel &amp; New Invoice
+            </button>
+          </div>
+        )}
         {isDragOver && (
           <div className="absolute inset-0 z-50 flex items-center justify-center bg-white/80 rounded-xl pointer-events-none">
             <h2 className="text-3xl font-bold text-purple-600">Drop Product Here!</h2>
@@ -747,10 +796,28 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
         <div className="relative">
           {/* Header Actions */}
           <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6 pb-6 border-b border-gray-200 gap-4">
-            <div className="flex flex-col">
-              <h2 style={{ fontSize: '22px', fontWeight: 700, color: 'var(--color-text-primary)' }}>
-                {isEditMode ? `Edit ${invoiceNumber}` : isCreditNote ? 'New Credit Note' : 'New Invoice'}
-              </h2>
+            <div className="flex flex-col shrink-0">
+              <div className="flex items-center gap-2.5">
+                <h2
+                  className="whitespace-nowrap"
+                  style={{
+                    fontSize: '22px',
+                    fontWeight: 700,
+                    color: isEditMode ? '#B45309' : 'var(--color-text-primary)',
+                  }}
+                >
+                  {isEditMode
+                    ? `Editing ${invoiceNumber}`
+                    : isCreditNote
+                      ? 'New Credit Note'
+                      : 'New Invoice'}
+                </h2>
+                {!isEditMode && editingInvoiceId && (
+                  <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 whitespace-nowrap">
+                    {invoiceNumber}
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-2 mt-1 flex-wrap">
                 {isDraftRestored && !isEditMode && (
                   <span className="text-xs font-semibold px-2 py-0.5 rounded-full" style={{ background: '#FFF7ED', color: '#C2410C' }}>
@@ -822,9 +889,19 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
                 <button
                   onClick={handleSave}
                   disabled={saving}
-                  className="btn-primary px-5 py-2 min-h-[44px] disabled:opacity-50"
+                  className={
+                    isEditMode
+                      ? 'bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg transition shadow-sm px-5 py-2 min-h-[44px] disabled:opacity-50 whitespace-nowrap'
+                      : 'btn-primary px-5 py-2 min-h-[44px] disabled:opacity-50 whitespace-nowrap'
+                  }
                 >
-                  {saving ? 'Saving...' : isEditMode ? '💾 Update' : '💾 Save'}
+                  {saving
+                    ? 'Saving...'
+                    : isEditMode
+                      ? '💾 Save Changes'
+                      : editingInvoiceId
+                        ? '💾 Update'
+                        : '💾 Save'}
                 </button>
                 {validItemCount > 0 && (
                   <button
@@ -1379,8 +1456,22 @@ export function InvoiceForm({ initialInvoiceId }: { initialInvoiceId?: string })
 
       {/* Mobile Sticky Action Bar */}
       <div className="md:hidden fixed bottom-[60px] left-0 right-0 bg-white border-t border-gray-200 p-3 flex gap-3 shadow-[0_-10px_15px_-3px_rgba(0,0,0,0.1)] z-40 no-print">
-        <button onClick={handleSave} disabled={saving} className="btn-primary flex-1 min-h-[48px]">
-          {saving ? 'Saving...' : isEditMode ? '💾 Update' : '💾 Save'}
+        <button
+          onClick={handleSave}
+          disabled={saving}
+          className={
+            isEditMode
+              ? 'bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg transition shadow-sm flex-1 min-h-[48px] disabled:opacity-50'
+              : 'btn-primary flex-1 min-h-[48px] disabled:opacity-50'
+          }
+        >
+          {saving
+            ? 'Saving...'
+            : isEditMode
+              ? '💾 Save Changes'
+              : editingInvoiceId
+                ? '💾 Update'
+                : '💾 Save'}
         </button>
         {validItemCount > 0 && (
           <button

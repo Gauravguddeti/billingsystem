@@ -31,6 +31,8 @@ export function InvoicePrint({
 
   let leftSpan = 7;
   if (hasMrp) leftSpan++;
+  const qtyPrefixSpan = hasMrp ? 4 : 3; // #, Item, HSN, [MRP]
+  const qtySuffixSpan = 3; // Unit, Free, Rate
 
   let rightSpan = 1; // Total column
   if (hasDisc) rightSpan++;
@@ -187,7 +189,11 @@ export function InvoicePrint({
             })}
 
             <tr>
-              <td colSpan={leftSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>
+              <td colSpan={qtyPrefixSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>
+                Total Qty:
+              </td>
+              <td style={{ fontWeight: 'bold' }}>{totalQty}</td>
+              <td colSpan={qtySuffixSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>
                 Subtotal:
               </td>
               <td colSpan={rightSpan} style={{ textAlign: 'right', fontWeight: 'bold' }}>
@@ -242,15 +248,6 @@ export function InvoicePrint({
                 </td>
               </tr>
             )}
-
-            <tr>
-              <td
-                colSpan={leftSpan + rightSpan}
-                style={{ textAlign: 'right', fontSize: '10px', color: '#555', paddingTop: '4px' }}
-              >
-                Total Qty: {totalQty}
-              </td>
-            </tr>
 
             <tr>
               <td colSpan={leftSpan} style={{ textAlign: 'right', fontWeight: 'bold', fontSize: '16px' }}>

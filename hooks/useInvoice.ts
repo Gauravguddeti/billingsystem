@@ -69,7 +69,11 @@ function readInitialDraft(initialInvoiceId?: string): {
   }
 
   const params = new URLSearchParams(window.location.search);
-  if (params.get('duplicate') === '1' || params.get('credit_note') === '1') {
+  if (
+    params.get('duplicate') === '1' ||
+    params.get('credit_note') === '1' ||
+    Boolean(params.get('updated'))
+  ) {
     return { draft: null, restored: false };
   }
 
